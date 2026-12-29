@@ -286,10 +286,22 @@ impl VelaWindow {
         seek_row.append(&seek_scale);
         seek_row.append(&duration_btn);
 
-        // Controls row
-        let ctrl_row = gtk::Box::builder()
+        // Controls row — gtk::CenterBox keeps the play cluster mathematically centered
+        let left_cluster = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
-            .spacing(6)
+            .spacing(4)
+            .valign(gtk::Align::Center)
+            .build();
+        let center_cluster = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(2)
+            .halign(gtk::Align::Center)
+            .valign(gtk::Align::Center)
+            .build();
+        let right_cluster = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(2)
+            .valign(gtk::Align::Center)
             .build();
 
         let prev_btn = osd_btn("media-skip-backward-symbolic", "Previous (P)");
@@ -315,13 +327,10 @@ impl VelaWindow {
                 0.0,
             ))
             .draw_value(false)
-            .width_request(96)
+            .width_request(92)
             .tooltip_text("Volume (Up/Down or scroll wheel)")
             .build();
         volume_scale.add_css_class("osd-seek");
-
-        // Spacer
-        let spacer = gtk::Box::builder().hexpand(true).build();
 
         // Loop toggle
         let loop_btn = osd_btn("media-playlist-consecutive-symbolic", "Loop: Off (Shift+L)");
@@ -330,11 +339,11 @@ impl VelaWindow {
         let aspect_box = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .spacing(2)
-            .margin_top(4)
-            .margin_bottom(4)
-            .margin_start(4)
-            .margin_end(4)
-            .width_request(120)
+            .margin_top(2)
+            .margin_bottom(2)
+            .margin_start(2)
+            .margin_end(2)
+            .width_request(128)
             .build();
         let aspect_popover = gtk::Popover::builder().child(&aspect_box).build();
         aspect_popover.add_css_class("vela-popover");
@@ -389,22 +398,32 @@ impl VelaWindow {
         let shot_btn = osd_btn("camera-photo-symbolic", "Screenshot (Shift+S)");
         let fullscreen_btn = osd_btn("view-fullscreen-symbolic", "Fullscreen (F)");
 
-        ctrl_row.append(&mute_btn);
-        ctrl_row.append(&volume_scale);
-        ctrl_row.append(&spacer);
-        ctrl_row.append(&prev_btn);
-        ctrl_row.append(&back_btn);
-        ctrl_row.append(&play_btn);
-        ctrl_row.append(&fwd_btn);
-        ctrl_row.append(&next_btn);
-        let right_spacer = gtk::Box::builder().hexpand(true).build();
-        ctrl_row.append(&right_spacer);
-        ctrl_row.append(&loop_btn);
-        ctrl_row.append(&aspect_btn);
-        ctrl_row.append(&speed_btn);
-        ctrl_row.append(&tracks_btn);
-        ctrl_row.append(&shot_btn);
-        ctrl_row.append(&fullscreen_btn);
+        let divider = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        divider.add_css_class("osd-divider");
+
+        left_cluster.append(&mute_btn);
+        left_cluster.append(&volume_scale);
+
+        center_cluster.append(&prev_btn);
+        center_cluster.append(&back_btn);
+        center_cluster.append(&play_btn);
+        center_cluster.append(&fwd_btn);
+        center_cluster.append(&next_btn);
+
+        right_cluster.append(&aspect_btn);
+        right_cluster.append(&speed_btn);
+        right_cluster.append(&divider);
+        right_cluster.append(&loop_btn);
+        right_cluster.append(&tracks_btn);
+        right_cluster.append(&shot_btn);
+        right_cluster.append(&fullscreen_btn);
+
+        let ctrl_row = gtk::CenterBox::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .start_widget(&left_cluster)
+            .center_widget(&center_cluster)
+            .end_widget(&right_cluster)
+            .build();
 
         osd_pill.append(&seek_row);
         osd_pill.append(&ctrl_row);

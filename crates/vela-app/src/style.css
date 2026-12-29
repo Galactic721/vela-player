@@ -25,43 +25,67 @@ window.vela-window {
   letter-spacing: -0.01em;
 }
 
-.floating-icon-btn {
-  background-color: rgba(22, 22, 28, 0.68);
+.floating-icon-btn,
+menubutton.floating-icon-btn > button {
+  background-image: none;
+  background-color: rgba(20, 20, 26, 0.72);
   color: rgba(255, 255, 255, 0.92);
   border: 1px solid rgba(255, 255, 255, 0.12);
   border-radius: 999px;
   min-width: 34px;
   min-height: 34px;
-  padding: 4px;
-  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.28);
+  padding: 0;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 4px 12px rgba(0, 0, 0, 0.32);
   transition: background-color 140ms ease, border-color 140ms ease;
 }
 
-.floating-icon-btn:hover {
-  background-color: rgba(52, 52, 64, 0.88);
-  border-color: rgba(255, 255, 255, 0.26);
+menubutton.floating-icon-btn {
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  padding: 0;
+  margin: 0;
 }
 
-.floating-icon-btn:active {
-  background-color: rgba(70, 70, 86, 0.94);
+.floating-icon-btn:hover,
+menubutton.floating-icon-btn > button:hover {
+  background-color: rgba(48, 48, 60, 0.88);
+  border-color: rgba(255, 255, 255, 0.24);
+}
+
+.floating-icon-btn:active,
+menubutton.floating-icon-btn > button:active,
+menubutton.floating-icon-btn > button:checked {
+  background-color: rgba(66, 66, 82, 0.95);
 }
 
 .floating-osd-wrap {
-  padding: 0 20px 20px 20px;
+  padding: 0 24px 22px 24px;
 }
 
+/* IINA / GNOME Showtime inspired detached frosted capsule */
 .floating-osd {
-  background-color: rgba(16, 16, 22, 0.88);
-  border: 1px solid rgba(255, 255, 255, 0.12);
+  background-color: rgba(20, 20, 26, 0.82);
+  border: 1px solid rgba(255, 255, 255, 0.13);
   border-radius: 22px;
-  padding: 12px 18px 12px 18px;
-  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.58);
-  min-width: 480px;
+  padding: 12px 18px 10px 18px;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.09),
+    0 18px 44px rgba(0, 0, 0, 0.62),
+    0 4px 12px rgba(0, 0, 0, 0.35);
+  min-width: 620px;
+}
+
+.osd-divider {
+  background-color: rgba(255, 255, 255, 0.12);
+  min-width: 1px;
+  min-height: 18px;
+  margin: 6px 4px;
 }
 
 .osd-time {
-  color: rgba(255, 255, 255, 0.78);
-  font-size: 0.78rem;
+  color: rgba(255, 255, 255, 0.72);
+  font-size: 0.76rem;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
   min-width: 48px;
@@ -75,28 +99,27 @@ window.vela-window {
 }
 
 .osd-seek:hover trough {
-  background-color: rgba(255, 255, 255, 0.26);
+  background-color: rgba(255, 255, 255, 0.28);
 }
 
 .osd-seek highlight {
-  background-color: #8292ff;
+  background-color: #8b9aff;
   border-radius: 999px;
 }
 
-/* Keep slider size constant on hover so layout never jitters */
+/* Constant thumb geometry prevents layout jitter on hover */
 .osd-seek slider {
   background-color: #ffffff;
   border-radius: 999px;
   min-width: 12px;
   min-height: 12px;
   margin: -4px;
-  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.48);
-  transition: box-shadow 120ms ease, background-color 120ms ease;
+  box-shadow: 0 1px 5px rgba(0, 0, 0, 0.5);
+  transition: box-shadow 140ms ease;
 }
 
 .osd-seek:hover slider {
-  background-color: #ffffff;
-  box-shadow: 0 0 0 4px rgba(130, 146, 255, 0.28), 0 2px 8px rgba(0, 0, 0, 0.55);
+  box-shadow: 0 0 0 5px rgba(139, 154, 255, 0.26), 0 2px 8px rgba(0, 0, 0, 0.55);
 }
 
 .osd-seek.vol-boost highlight {
@@ -104,17 +127,19 @@ window.vela-window {
 }
 
 .osd-seek.vol-boost:hover slider {
-  box-shadow: 0 0 0 4px rgba(245, 158, 11, 0.28), 0 2px 8px rgba(0, 0, 0, 0.55);
+  box-shadow: 0 0 0 5px rgba(245, 158, 11, 0.26), 0 2px 8px rgba(0, 0, 0, 0.55);
 }
 
 .osd-time-btn {
+  background-image: none;
   background: transparent;
   border: none;
+  box-shadow: none;
   padding: 2px 6px;
   min-height: 0;
   min-width: 52px;
-  color: rgba(255, 255, 255, 0.78);
-  font-size: 0.78rem;
+  color: rgba(255, 255, 255, 0.72);
+  font-size: 0.76rem;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
   border-radius: 8px;
@@ -127,93 +152,112 @@ window.vela-window {
 }
 
 .hud-pill {
-  background-color: rgba(14, 14, 20, 0.9);
+  background-color: rgba(16, 16, 22, 0.9);
   color: #ffffff;
   border: 1px solid rgba(255, 255, 255, 0.14);
   border-radius: 999px;
   padding: 8px 18px;
-  font-size: 0.9rem;
+  font-size: 0.88rem;
   font-weight: 600;
   letter-spacing: -0.01em;
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.52);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 12px 30px rgba(0, 0, 0, 0.55);
 }
 
-.osd-btn {
+/* Strip outer GTK4 MenuButton chrome so icon & pill buttons never double-border */
+menubutton.osd-btn,
+menubutton.osd-pill-btn {
   background: transparent;
-  color: rgba(255, 255, 255, 0.88);
-  border: 1px solid transparent;
+  border: none;
+  box-shadow: none;
+  padding: 0;
+  margin: 0;
+}
+
+button.osd-btn,
+menubutton.osd-btn > button {
+  background-image: none;
+  background-color: transparent;
+  color: rgba(255, 255, 255, 0.86);
+  border: none;
+  box-shadow: none;
   border-radius: 999px;
   min-width: 34px;
   min-height: 34px;
-  padding: 4px;
-  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+  padding: 0;
+  transition: background-color 130ms ease, color 130ms ease;
 }
 
-.osd-btn:hover {
-  background-color: rgba(255, 255, 255, 0.12);
+button.osd-btn:hover,
+menubutton.osd-btn > button:hover {
+  background-color: rgba(255, 255, 255, 0.13);
   color: #ffffff;
 }
 
-.osd-btn:active,
-.osd-btn:checked {
-  background-color: rgba(255, 255, 255, 0.18);
-  border-color: rgba(255, 255, 255, 0.14);
+button.osd-btn:active,
+menubutton.osd-btn > button:active,
+menubutton.osd-btn > button:checked {
+  background-color: rgba(255, 255, 255, 0.2);
+  color: #ffffff;
 }
 
-.osd-btn-active {
-  color: #9ba8ff;
-  background-color: rgba(130, 146, 255, 0.18);
-  border-color: rgba(130, 146, 255, 0.28);
+button.osd-btn-active,
+menubutton.osd-btn-active > button {
+  color: #a5b2ff;
+  background-color: rgba(139, 154, 255, 0.18);
 }
 
-.osd-play-btn {
-  background-color: #ffffff;
-  color: #09090b;
+button.osd-play-btn {
+  background-image: none;
+  background-color: #f4f4f8;
+  color: #0b0b10;
+  border: none;
   border-radius: 999px;
   min-width: 42px;
   min-height: 42px;
-  padding: 6px;
-  margin: 0 4px;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.44);
-  transition: background-color 120ms ease, box-shadow 120ms ease;
+  padding: 0;
+  margin: 0 6px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
+  transition: background-color 130ms ease, box-shadow 130ms ease;
 }
 
-.osd-play-btn:hover {
-  background-color: #e6e9ff;
-  box-shadow: 0 6px 20px rgba(130, 146, 255, 0.28);
+button.osd-play-btn:hover {
+  background-color: #ffffff;
+  box-shadow: 0 0 0 4px rgba(255, 255, 255, 0.18), 0 6px 20px rgba(0, 0, 0, 0.5);
 }
 
-.osd-play-btn:active {
-  background-color: #d0d6ff;
+button.osd-play-btn:active {
+  background-color: #d8ddff;
 }
 
-.osd-pill-btn {
-  background-color: rgba(255, 255, 255, 0.08);
-  color: rgba(255, 255, 255, 0.92);
-  border: 1px solid rgba(255, 255, 255, 0.12);
+menubutton.osd-pill-btn > button {
+  background-image: none;
+  background-color: transparent;
+  color: rgba(255, 255, 255, 0.86);
+  border: none;
+  box-shadow: none;
   border-radius: 999px;
   font-size: 0.78rem;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
-  padding: 4px 11px;
-  min-height: 30px;
-  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+  padding: 0 10px;
+  min-height: 32px;
+  transition: background-color 130ms ease, color 130ms ease;
 }
 
-.osd-pill-btn:hover {
-  background-color: rgba(255, 255, 255, 0.16);
-  border-color: rgba(255, 255, 255, 0.22);
+menubutton.osd-pill-btn > button:hover {
+  background-color: rgba(255, 255, 255, 0.13);
+  color: #ffffff;
 }
 
-.osd-pill-btn:checked,
-.osd-pill-btn:active {
-  background-color: rgba(255, 255, 255, 0.22);
+menubutton.osd-pill-btn > button:active,
+menubutton.osd-pill-btn > button:checked {
+  background-color: rgba(255, 255, 255, 0.2);
+  color: #ffffff;
 }
 
-.osd-pill-btn.pill-active {
-  color: #b5c0ff;
-  background-color: rgba(130, 146, 255, 0.2);
-  border-color: rgba(130, 146, 255, 0.36);
+menubutton.pill-active > button {
+  color: #b7c2ff;
+  background-color: rgba(139, 154, 255, 0.2);
 }
 
 /* Sleek dark glass popovers for dock selectors */
