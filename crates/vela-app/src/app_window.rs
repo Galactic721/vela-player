@@ -337,6 +337,7 @@ impl VelaWindow {
             .width_request(120)
             .build();
         let aspect_popover = gtk::Popover::builder().child(&aspect_box).build();
+        aspect_popover.add_css_class("vela-popover");
         let aspect_btn = gtk::MenuButton::builder()
             .label("Auto")
             .popover(&aspect_popover)
@@ -348,14 +349,15 @@ impl VelaWindow {
         // Tracks & subtitles popover
         let tracks_box = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
-            .spacing(4)
-            .margin_top(6)
-            .margin_bottom(6)
-            .margin_start(8)
-            .margin_end(8)
-            .width_request(250)
+            .spacing(3)
+            .margin_top(4)
+            .margin_bottom(4)
+            .margin_start(4)
+            .margin_end(4)
+            .width_request(260)
             .build();
         let tracks_popover = gtk::Popover::builder().child(&tracks_box).build();
+        tracks_popover.add_css_class("vela-popover");
         let tracks_btn = gtk::MenuButton::builder()
             .icon_name("media-view-subtitles-symbolic")
             .popover(&tracks_popover)
@@ -368,13 +370,14 @@ impl VelaWindow {
         let speed_box = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .spacing(2)
-            .margin_top(4)
-            .margin_bottom(4)
-            .margin_start(4)
-            .margin_end(4)
-            .width_request(130)
+            .margin_top(2)
+            .margin_bottom(2)
+            .margin_start(2)
+            .margin_end(2)
+            .width_request(144)
             .build();
         let speed_popover = gtk::Popover::builder().child(&speed_box).build();
+        speed_popover.add_css_class("vela-popover");
         let speed_btn = gtk::MenuButton::builder()
             .label("1×")
             .popover(&speed_popover)
@@ -785,7 +788,7 @@ impl AppCtx {
                 }
             }
             PlayerEvent::RateChanged(r) => {
-                self.speed_btn.set_label(&format!("{r}×"));
+                self.update_speed_btn(r);
             }
             PlayerEvent::VolumeChanged(v) => {
                 let pct = (v * 100.0).round() as i32;
@@ -921,7 +924,8 @@ impl AppCtx {
         }
 
         if let Some(resume_us) = self.state.borrow().resume_position_for(&item.location) {
-            self.engine.borrow().seek_time_us(resume_us, false);
+            // Fast keyframe seek on resume prevents HEVC VA-API decode stalls at startup.
+            self.engine.borrow().seek_time_us(resume_us, true);
             let toast = adw::Toast::builder()
                 .title(format!("Resumed at {}", format_time_us(resume_us)))
                 .button_label("Start Over")
@@ -1033,10 +1037,24 @@ impl AppCtx {
     fn apply_aspect_ratio(&self, ar: AspectRatio) {
         self.aspect_ratio.set(ar);
         self.aspect_btn.set_label(ar.label());
+        if ar == AspectRatio::Default {
+            self.aspect_btn.remove_css_class("pill-active");
+        } else {
+            self.aspect_btn.add_css_class("pill-active");
+        }
         // Drive scaling directly in the GL quad renderer so every ratio & Fill works immediately.
         self.video_surface.set_aspect_ratio(ar);
         self.engine.borrow().set_aspect_ratio(AspectRatio::Default);
         self.show_hud(&format!("Aspect: {}", ar.label()));
+    }
+
+    fn update_speed_btn(&self, spd: f32) {
+        self.speed_btn.set_label(&format!("{spd}×"));
+        if (spd - 1.0).abs() < 0.01 {
+            self.speed_btn.remove_css_class("pill-active");
+        } else {
+            self.speed_btn.add_css_class("pill-active");
+        }
     }
 
     fn rebuild_speed_popover(self: &Rc<Self>) {
@@ -1046,21 +1064,16 @@ impl AppCtx {
         let cur = self.engine.borrow().rate();
         for &spd in SPEEDS {
             let active = (spd - cur).abs() < 0.02;
-            let prefix = if active { "● " } else { "   " };
             let lbl = if (spd - 1.0).abs() < 0.01 {
-                format!("{prefix}1× (Normal)")
+                "1× (Normal)".to_string()
             } else {
-                format!("{prefix}{spd}×")
+                format!("{spd}×")
             };
-            let b = gtk::Button::builder()
-                .label(&lbl)
-                .css_classes(["flat"])
-                .halign(gtk::Align::Fill)
-                .build();
+            let b = menu_item_btn(&lbl, active);
             let c = self.clone();
             b.connect_clicked(move |_| {
                 c.engine.borrow().set_rate(spd);
-                c.speed_btn.set_label(&format!("{spd}×"));
+                c.update_speed_btn(spd);
                 c.show_hud(&format!("Speed {spd}×"));
                 c.speed_popover.popdown();
             });
@@ -1074,13 +1087,7 @@ impl AppCtx {
         }
         let cur = self.aspect_ratio.get();
         for &ar in AspectRatio::all() {
-            let prefix = if ar == cur { "● " } else { "   " };
-            let lbl = format!("{prefix}{}", ar.label());
-            let b = gtk::Button::builder()
-                .label(&lbl)
-                .css_classes(["flat"])
-                .halign(gtk::Align::Fill)
-                .build();
+            let b = menu_item_btn(ar.label(), ar == cur);
             let c = self.clone();
             b.connect_clicked(move |_| {
                 c.apply_aspect_ratio(ar);
@@ -1226,16 +1233,7 @@ impl AppCtx {
         } else {
             for t in audio_tracks {
                 let label_text = t.display_label();
-                let lbl = if t.selected {
-                    format!("● {label_text}")
-                } else {
-                    format!("   {label_text}")
-                };
-                let b = gtk::Button::builder()
-                    .label(&lbl)
-                    .css_classes(["flat"])
-                    .halign(gtk::Align::Fill)
-                    .build();
+                let b = menu_item_btn(&label_text, t.selected);
                 let tid = t.id.clone();
                 let this = self.clone();
                 b.connect_clicked(move |_| {
@@ -1258,14 +1256,11 @@ impl AppCtx {
         let sub_tracks = self.engine.borrow().tracks(TrackKind::Subtitle);
         let any_sub_selected = sub_tracks.iter().any(|t| t.selected);
 
-        let off_btn = gtk::Button::builder()
-            .label(if any_sub_selected { "   Off" } else { "● Off" })
-            .css_classes(["flat"])
-            .halign(gtk::Align::Fill)
-            .build();
+        let off_btn = menu_item_btn("Off", !any_sub_selected);
         let this_off = self.clone();
         off_btn.connect_clicked(move |_| {
             this_off.engine.borrow().select_track(TrackKind::Subtitle, None);
+            this_off.tracks_btn.remove_css_class("osd-btn-active");
             this_off.show_hud("Subtitles: Off");
             this_off.tracks_popover.popdown();
         });
@@ -1273,22 +1268,14 @@ impl AppCtx {
 
         for t in sub_tracks {
             let label_text = t.display_label();
-            let lbl = if t.selected {
-                format!("● {label_text}")
-            } else {
-                format!("   {label_text}")
-            };
-            let b = gtk::Button::builder()
-                .label(&lbl)
-                .css_classes(["flat"])
-                .halign(gtk::Align::Fill)
-                .build();
+            let b = menu_item_btn(&label_text, t.selected);
             let tid = t.id.clone();
             let this = self.clone();
             b.connect_clicked(move |_| {
                 this.engine
                     .borrow()
                     .select_track(TrackKind::Subtitle, Some(&tid));
+                this.tracks_btn.add_css_class("osd-btn-active");
                 this.show_hud(&format!("Subtitles: {label_text}"));
                 this.tracks_popover.popdown();
             });
@@ -1544,14 +1531,14 @@ impl AppCtx {
             gdk::Key::bracketleft => {
                 let next = (self.engine.borrow().rate() - 0.25).max(0.25);
                 self.engine.borrow().set_rate(next);
-                self.speed_btn.set_label(&format!("{next}×"));
+                self.update_speed_btn(next);
                 self.show_hud(&format!("Speed {next}×"));
                 glib::Propagation::Stop
             }
             gdk::Key::bracketright => {
                 let next = (self.engine.borrow().rate() + 0.25).min(4.0);
                 self.engine.borrow().set_rate(next);
-                self.speed_btn.set_label(&format!("{next}×"));
+                self.update_speed_btn(next);
                 self.show_hud(&format!("Speed {next}×"));
                 glib::Propagation::Stop
             }
@@ -1661,12 +1648,14 @@ impl AppCtx {
         self.hover_zone.set(zone);
 
         if self.playback_state.get() != PlaybackState::Playing || self.any_popover_open() {
-            self.header_revealer.set_reveal_child(
+            set_revealed_if_changed(
+                &self.header_revealer,
                 self.playback_state.get() != PlaybackState::Playing
                     || self.menu_btn.is_active()
                     || zone == HoverZone::Top,
             );
-            self.osd_revealer.set_reveal_child(
+            set_revealed_if_changed(
+                &self.osd_revealer,
                 self.playback_state.get() != PlaybackState::Playing
                     || self.speed_btn.is_active()
                     || self.aspect_btn.is_active()
@@ -1681,8 +1670,8 @@ impl AppCtx {
 
         // Strict zone reveal: dock shows ONLY when moving into the bottom zone;
         // title header shows ONLY when moving into the top zone.
-        self.header_revealer.set_reveal_child(zone == HoverZone::Top);
-        self.osd_revealer.set_reveal_child(zone == HoverZone::Bottom);
+        set_revealed_if_changed(&self.header_revealer, zone == HoverZone::Top);
+        set_revealed_if_changed(&self.osd_revealer, zone == HoverZone::Bottom);
     }
 
     fn bump_zone(&self, zone: HoverZone) {
@@ -1734,8 +1723,8 @@ impl AppCtx {
             && !self.split_view.shows_sidebar()
             && self.last_activity.get().elapsed() >= OSD_HIDE_DELAY
         {
-            self.osd_revealer.set_reveal_child(false);
-            self.header_revealer.set_reveal_child(false);
+            set_revealed_if_changed(&self.osd_revealer, false);
+            set_revealed_if_changed(&self.header_revealer, false);
             self.set_cursor_hidden(true);
         }
     }
@@ -1859,6 +1848,43 @@ fn osd_btn(icon: &str, tooltip: &str) -> gtk::Button {
         .build();
     btn.add_css_class("osd-btn");
     btn
+}
+
+fn menu_item_btn(label: &str, selected: bool) -> gtk::Button {
+    let row = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(8)
+        .halign(gtk::Align::Fill)
+        .build();
+    let dot = gtk::Label::builder()
+        .label(if selected { "●" } else { "" })
+        .width_chars(2)
+        .xalign(0.5)
+        .build();
+    let text = gtk::Label::builder()
+        .label(label)
+        .xalign(0.0)
+        .hexpand(true)
+        .ellipsize(gtk::pango::EllipsizeMode::End)
+        .build();
+    row.append(&dot);
+    row.append(&text);
+    let btn = gtk::Button::builder()
+        .child(&row)
+        .halign(gtk::Align::Fill)
+        .build();
+    btn.add_css_class("flat");
+    btn.add_css_class("vela-menu-item");
+    if selected {
+        btn.add_css_class("selected");
+    }
+    btn
+}
+
+fn set_revealed_if_changed(rev: &gtk::Revealer, want: bool) {
+    if rev.reveals_child() != want {
+        rev.set_reveal_child(want);
+    }
 }
 
 fn muted_label(text: &str) -> gtk::Label {

@@ -208,10 +208,18 @@ mod imp {
                 // Prefer PulseAudio (works seamlessly on PipeWire-Pulse in Flatpak with
                 // ~120ms latency for instant volume/speed response), falling back to ALSA.
                 CString::new("--aout=pulse,alsa").unwrap(),
-                CString::new("--file-caching=300").unwrap(),
+                // Generous demuxer caching prevents starvation on high-bitrate 10-bit
+                // HEVC MKVs and audio track switches (AC-3 <-> HE-AAC).
+                CString::new("--file-caching=1000").unwrap(),
+                CString::new("--network-caching=1500").unwrap(),
             ];
-            if !hardware_decoding {
-                args.push(CString::new("--avcodec-hw=none").unwrap());
+            if hardware_decoding {
+                // Single-threaded dispatch with VA-API avoids Intel iHD + FFmpeg
+                // frame-threading POC races and dropped reference frames on 10-bit HEVC.
+                args.push(CString::new("--avcodec-threads=1").unwrap());
+            } else {
+                // VLC 4.0 replaced `--avcodec-hw=none` with `--dec-dev=none`.
+                args.push(CString::new("--dec-dev=none").unwrap());
             }
             let arg_ptrs: Vec<*const c_char> = args.iter().map(|s| s.as_ptr()).collect();
 
