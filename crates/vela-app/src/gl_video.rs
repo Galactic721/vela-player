@@ -22,15 +22,28 @@ const EGL_NO_CONTEXT: *mut c_void = ptr::null_mut();
 const EGL_NO_SURFACE: *mut c_void = ptr::null_mut();
 const EGL_TRUE: c_uint = 1;
 const EGL_NONE: c_int = 0x3038;
+const EGL_ALPHA_SIZE: c_int = 0x3021;
+const EGL_BLUE_SIZE: c_int = 0x3022;
+const EGL_GREEN_SIZE: c_int = 0x3023;
+const EGL_RED_SIZE: c_int = 0x3024;
 const EGL_CONFIG_ID: c_int = 0x3028;
+const EGL_SURFACE_TYPE: c_int = 0x3033;
+const EGL_PBUFFER_BIT: c_int = 0x0001;
+const EGL_RENDERABLE_TYPE: c_int = 0x3040;
+const EGL_OPENGL_ES2_BIT: c_int = 0x0004;
+const EGL_OPENGL_BIT: c_int = 0x0008;
+const EGL_OPENGL_ES3_BIT: c_int = 0x0040;
+const EGL_EXTENSIONS: c_int = 0x3055;
 const EGL_WIDTH: c_int = 0x3057;
 const EGL_HEIGHT: c_int = 0x3056;
+const EGL_CONTEXT_CLIENT_TYPE: c_int = 0x3097;
 const EGL_CONTEXT_CLIENT_VERSION: c_int = 0x3098;
 const EGL_CONTEXT_MAJOR_VERSION: c_int = 0x3098;
 const EGL_CONTEXT_MINOR_VERSION: c_int = 0x30FB;
 const EGL_CONTEXT_OPENGL_PROFILE_MASK: c_int = 0x30FD;
 const EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT: c_int = 0x0000_0001;
 const EGL_OPENGL_ES_API: c_uint = 0x30A0;
+const EGL_OPENGL_API: c_uint = 0x30A2;
 
 #[allow(non_snake_case, dead_code)]
 struct EglFns {
@@ -38,6 +51,7 @@ struct EglFns {
     eglGetCurrentContext: unsafe extern "C" fn() -> *mut c_void,
     eglQueryAPI: unsafe extern "C" fn() -> c_uint,
     eglBindAPI: unsafe extern "C" fn(c_uint) -> c_uint,
+    eglQueryString: unsafe extern "C" fn(*mut c_void, c_int) -> *const c_char,
     eglQueryContext: unsafe extern "C" fn(*mut c_void, *mut c_void, c_int, *mut c_int) -> c_uint,
     eglChooseConfig:
         unsafe extern "C" fn(*mut c_void, *const c_int, *mut *mut c_void, c_int, *mut c_int) -> c_uint,
@@ -53,13 +67,32 @@ struct EglFns {
     eglGetError: unsafe extern "C" fn() -> c_int,
 }
 
+unsafe fn dlopen_gl_lib(use_gles: bool) -> *mut c_void {
+    let candidates: &[&str] = if use_gles {
+        &["libGLESv2.so.2", "libGLESv2.so"]
+    } else {
+        &["libGL.so.1", "libGL.so"]
+    };
+    for name in candidates {
+        if let Ok(c) = CString::new(*name) {
+            let h = libc::dlopen(c.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
+            if !h.is_null() {
+                return h;
+            }
+        }
+    }
+    ptr::null_mut()
+}
+
 unsafe fn dlsym_lib(handle: *mut c_void, name: &str) -> *mut c_void {
     let Ok(c) = CString::new(name) else {
         return ptr::null_mut();
     };
-    let p = libc::dlsym(handle, c.as_ptr());
-    if !p.is_null() {
-        return p;
+    if !handle.is_null() {
+        let p = libc::dlsym(handle, c.as_ptr());
+        if !p.is_null() {
+            return p;
+        }
     }
     libc::dlsym(libc::RTLD_DEFAULT, c.as_ptr())
 }
@@ -89,6 +122,7 @@ impl EglFns {
             eglGetCurrentContext: sym!(eglGetCurrentContext),
             eglQueryAPI: sym!(eglQueryAPI),
             eglBindAPI: sym!(eglBindAPI),
+            eglQueryString: sym!(eglQueryString),
             eglQueryContext: sym!(eglQueryContext),
             eglChooseConfig: sym!(eglChooseConfig),
             eglCreateContext: sym!(eglCreateContext),
@@ -108,6 +142,7 @@ struct SharedEglContext {
     display: *mut c_void,
     context: *mut c_void,
     surface: *mut c_void,
+    gl_lib: *mut c_void,
     api: c_uint,
 }
 
@@ -126,22 +161,126 @@ impl SharedEglContext {
             tracing::error!("EGL display or GTK context is not current in GtkGLArea::realize");
             return None;
         }
-        let api = (egl.eglQueryAPI)();
+
+        let mut client_type: c_int = 0;
+        let api = if (egl.eglQueryContext)(
+            display,
+            share_ctx,
+            EGL_CONTEXT_CLIENT_TYPE,
+            &mut client_type,
+        ) == EGL_TRUE
+            && (client_type as c_uint == EGL_OPENGL_ES_API
+                || client_type as c_uint == EGL_OPENGL_API)
+        {
+            client_type as c_uint
+        } else {
+            (egl.eglQueryAPI)()
+        };
+
+        let ext_ptr = (egl.eglQueryString)(display, EGL_EXTENSIONS);
+        let exts = if ext_ptr.is_null() {
+            String::new()
+        } else {
+            CStr::from_ptr(ext_ptr).to_string_lossy().into_owned()
+        };
+        let has_no_config = exts.split_whitespace().any(|e| e == "EGL_KHR_no_config_context");
+        let has_surfaceless = exts
+            .split_whitespace()
+            .any(|e| e == "EGL_KHR_surfaceless_context");
+
         let mut config_id: c_int = 0;
         let mut config: *mut c_void = ptr::null_mut();
         let mut num_cfg: c_int = 0;
-        if (egl.eglQueryContext)(display, share_ctx, EGL_CONFIG_ID, &mut config_id) == EGL_TRUE {
+        let mut config_mode = "config-id";
+
+        if (egl.eglQueryContext)(display, share_ctx, EGL_CONFIG_ID, &mut config_id) == EGL_TRUE
+            && config_id > 0
+        {
             let cfg_attrs = [EGL_CONFIG_ID, config_id, EGL_NONE];
             let _ = (egl.eglChooseConfig)(display, cfg_attrs.as_ptr(), &mut config, 1, &mut num_cfg);
         }
+
         if config.is_null() || num_cfg < 1 {
-            tracing::error!("failed to look up matching EGLConfig (config_id={config_id})");
-            return None;
+            config = ptr::null_mut();
+            if has_no_config {
+                config_mode = "no-config";
+            } else {
+                let renderable = if api == EGL_OPENGL_ES_API {
+                    EGL_OPENGL_ES3_BIT
+                } else {
+                    EGL_OPENGL_BIT
+                };
+                let fallback_attrs = [
+                    EGL_SURFACE_TYPE,
+                    EGL_PBUFFER_BIT,
+                    EGL_RENDERABLE_TYPE,
+                    renderable,
+                    EGL_RED_SIZE,
+                    8,
+                    EGL_GREEN_SIZE,
+                    8,
+                    EGL_BLUE_SIZE,
+                    8,
+                    EGL_ALPHA_SIZE,
+                    8,
+                    EGL_NONE,
+                ];
+                let _ = (egl.eglChooseConfig)(
+                    display,
+                    fallback_attrs.as_ptr(),
+                    &mut config,
+                    1,
+                    &mut num_cfg,
+                );
+                if (config.is_null() || num_cfg < 1) && api == EGL_OPENGL_ES_API {
+                    let es2_attrs = [
+                        EGL_SURFACE_TYPE,
+                        EGL_PBUFFER_BIT,
+                        EGL_RENDERABLE_TYPE,
+                        EGL_OPENGL_ES2_BIT,
+                        EGL_RED_SIZE,
+                        8,
+                        EGL_GREEN_SIZE,
+                        8,
+                        EGL_BLUE_SIZE,
+                        8,
+                        EGL_ALPHA_SIZE,
+                        8,
+                        EGL_NONE,
+                    ];
+                    let _ = (egl.eglChooseConfig)(
+                        display,
+                        es2_attrs.as_ptr(),
+                        &mut config,
+                        1,
+                        &mut num_cfg,
+                    );
+                }
+                if config.is_null() || num_cfg < 1 {
+                    tracing::error!(
+                        "failed to find matching EGLConfig (config_id={config_id}, no_config={has_no_config})"
+                    );
+                    return None;
+                }
+                config_mode = "fallback-config";
+            }
         }
 
+        let _ = (egl.eglBindAPI)(api);
+
         let context = if api == EGL_OPENGL_ES_API {
-            let es3 = [EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE];
-            let mut c = (egl.eglCreateContext)(display, config, share_ctx, es3.as_ptr());
+            let mut client_ver: c_int = 3;
+            let _ = (egl.eglQueryContext)(
+                display,
+                share_ctx,
+                EGL_CONTEXT_CLIENT_VERSION,
+                &mut client_ver,
+            );
+            let mut c = EGL_NO_CONTEXT;
+            if client_ver >= 3 {
+                let es3 = [EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE];
+                c = (egl.eglCreateContext)(display, config, share_ctx, es3.as_ptr());
+            }
             if c == EGL_NO_CONTEXT {
                 let es2 = [EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE];
                 c = (egl.eglCreateContext)(display, config, share_ctx, es2.as_ptr());
@@ -167,24 +306,46 @@ impl SharedEglContext {
 
         if context == EGL_NO_CONTEXT {
             tracing::error!(
-                "eglCreateContext failed for shared libvlc context (err=0x{:x})",
+                "eglCreateContext failed for shared libvlc context (mode={config_mode}, err=0x{:x})",
                 (egl.eglGetError)()
             );
             return None;
         }
 
-        // Prefer a tiny 1x1 pbuffer so we don't depend on surfaceless extension.
-        let pb_attrs = [EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE];
-        let surface = (egl.eglCreatePbufferSurface)(display, config, pb_attrs.as_ptr());
-        if surface == EGL_NO_SURFACE {
-            tracing::warn!(
-                "pbuffer creation returned EGL_NO_SURFACE (err=0x{:x}); falling back to surfaceless",
-                (egl.eglGetError)()
+        // Prefer a 1x1 pbuffer when a concrete EGLConfig is available; otherwise
+        // rely on EGL_KHR_surfaceless_context (standard on GTK4/Mesa Wayland).
+        let mut surface = EGL_NO_SURFACE;
+        let mut surface_mode = "surfaceless";
+        if !config.is_null() {
+            let pb_attrs = [EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE];
+            surface = (egl.eglCreatePbufferSurface)(display, config, pb_attrs.as_ptr());
+            if surface != EGL_NO_SURFACE {
+                surface_mode = "pbuffer";
+            } else if !has_surfaceless {
+                tracing::error!(
+                    "pbuffer creation failed (err=0x{:x}) and EGL_KHR_surfaceless_context is unavailable",
+                    (egl.eglGetError)()
+                );
+                let _ = (egl.eglDestroyContext)(display, context);
+                return None;
+            } else {
+                tracing::warn!(
+                    "pbuffer creation returned EGL_NO_SURFACE (err=0x{:x}); using surfaceless",
+                    (egl.eglGetError)()
+                );
+            }
+        } else if !has_surfaceless {
+            tracing::error!(
+                "EGL_KHR_no_config_context active without EGL_KHR_surfaceless_context"
             );
+            let _ = (egl.eglDestroyContext)(display, context);
+            return None;
         }
 
+        let gl_lib = dlopen_gl_lib(api == EGL_OPENGL_ES_API);
+
         tracing::info!(
-            "Created shared EGL context for libvlc (api={})",
+            "Created shared EGL context for libvlc (api={}, config={config_mode}, surface={surface_mode})",
             if api == EGL_OPENGL_ES_API { "GLES" } else { "OpenGL" }
         );
         Some(Self {
@@ -192,6 +353,7 @@ impl SharedEglContext {
             display,
             context,
             surface,
+            gl_lib,
             api,
         })
     }
@@ -238,6 +400,12 @@ impl SharedEglContext {
             if !p.is_null() {
                 return p;
             }
+            if !self.gl_lib.is_null() {
+                let p = libc::dlsym(self.gl_lib, c.as_ptr());
+                if !p.is_null() {
+                    return p;
+                }
+            }
             libc::dlsym(libc::RTLD_DEFAULT, c.as_ptr())
         }
     }
@@ -252,12 +420,15 @@ impl Drop for SharedEglContext {
             if self.context != EGL_NO_CONTEXT {
                 let _ = (self.egl.eglDestroyContext)(self.display, self.context);
             }
+            // Intentionally do not dlclose self.gl_lib; Mesa/NVIDIA drivers can
+            // crash when unloaded while process threads still reference them.
         }
     }
 }
 
 struct SharedEglSlot {
-    ctx: Mutex<Option<SharedEglContext>>,
+    /// `None` = still waiting for realize; `Some(None)` = realize attempted and failed.
+    ctx: Mutex<Option<Option<SharedEglContext>>>,
     ready: Condvar,
 }
 
@@ -269,9 +440,16 @@ impl SharedEglSlot {
         }
     }
 
-    fn set(&self, ctx: Option<SharedEglContext>) {
+    fn set_result(&self, ctx: Option<SharedEglContext>) {
         if let Ok(mut guard) = self.ctx.lock() {
-            *guard = ctx;
+            *guard = Some(ctx);
+            self.ready.notify_all();
+        }
+    }
+
+    fn reset(&self) {
+        if let Ok(mut guard) = self.ctx.lock() {
+            *guard = None;
             self.ready.notify_all();
         }
     }
@@ -281,14 +459,14 @@ impl SharedEglSlot {
         let Ok(guard) = self.ctx.lock() else {
             return false;
         };
-        if guard.is_some() {
-            return true;
+        if let Some(opt) = guard.as_ref() {
+            return opt.is_some();
         }
         let (guard, _) = self
             .ready
             .wait_timeout_while(guard, timeout, |c| c.is_none())
             .unwrap_or_else(|e| e.into_inner());
-        guard.is_some()
+        guard.as_ref().and_then(|o| o.as_ref()).is_some()
     }
 }
 
@@ -309,6 +487,8 @@ struct GlFns {
     glCreateProgram: unsafe extern "C" fn() -> u32,
     glAttachShader: unsafe extern "C" fn(u32, u32),
     glLinkProgram: unsafe extern "C" fn(u32),
+    glGetProgramiv: unsafe extern "C" fn(u32, u32, *mut i32),
+    glGetProgramInfoLog: unsafe extern "C" fn(u32, i32, *mut i32, *mut i8),
     glDeleteShader: unsafe extern "C" fn(u32),
     glGetUniformLocation: unsafe extern "C" fn(u32, *const i8) -> i32,
     glUniform1i: unsafe extern "C" fn(i32, i32),
@@ -357,6 +537,8 @@ impl GlFns {
             glCreateProgram: sym!(glCreateProgram),
             glAttachShader: sym!(glAttachShader),
             glLinkProgram: sym!(glLinkProgram),
+            glGetProgramiv: sym!(glGetProgramiv),
+            glGetProgramInfoLog: sym!(glGetProgramInfoLog),
             glDeleteShader: sym!(glDeleteShader),
             glGetUniformLocation: sym!(glGetUniformLocation),
             glUniform1i: sym!(glUniform1i),
@@ -375,6 +557,7 @@ const GL_TEXTURE0: u32 = 0x84C0;
 const GL_VERTEX_SHADER: u32 = 0x8B31;
 const GL_FRAGMENT_SHADER: u32 = 0x8B30;
 const GL_COMPILE_STATUS: u32 = 0x8B81;
+const GL_LINK_STATUS: u32 = 0x8B82;
 const GL_TRIANGLE_STRIP: u32 = 0x0005;
 
 const VERT_SRC_GL33: &str = r#"#version 330 core
@@ -499,12 +682,13 @@ impl VideoSurface {
                         .unwrap_or(false)
                 });
                 is_gles.set(use_gles);
+                let gl_lib = unsafe { dlopen_gl_lib(use_gles) };
 
                 let lookup = |name: &str| {
-                    egl_ctx
-                        .as_ref()
-                        .map(|c| c.get_proc_address(name))
-                        .unwrap_or(ptr::null_mut())
+                    if let Some(c) = egl_ctx.as_ref() {
+                        return c.get_proc_address(name);
+                    }
+                    unsafe { dlsym_lib(gl_lib, name) }
                 };
 
                 unsafe {
@@ -520,6 +704,24 @@ impl VideoSurface {
                         (fns.glAttachShader)(program, vs);
                         (fns.glAttachShader)(program, fs);
                         (fns.glLinkProgram)(program);
+                        let mut linked: i32 = 0;
+                        (fns.glGetProgramiv)(program, GL_LINK_STATUS, &mut linked);
+                        if linked == 0 {
+                            let mut buf = vec![0u8; 512];
+                            let mut len: i32 = 0;
+                            (fns.glGetProgramInfoLog)(
+                                program,
+                                buf.len() as i32,
+                                &mut len,
+                                buf.as_mut_ptr() as *mut i8,
+                            );
+                            let msg = CStr::from_bytes_until_nul(&buf)
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .unwrap_or_else(|_| {
+                                    String::from_utf8_lossy(&buf[..len.max(0) as usize]).into_owned()
+                                });
+                            tracing::error!("GL program link error: {msg}");
+                        }
                         (fns.glDeleteShader)(vs);
                         (fns.glDeleteShader)(fs);
 
@@ -538,7 +740,7 @@ impl VideoSurface {
                     }
                 }
 
-                shared_egl.set(egl_ctx);
+                shared_egl.set_result(egl_ctx);
                 realized.set(true);
             });
         }
@@ -562,7 +764,7 @@ impl VideoSurface {
                     }
                 }
                 *st = RendererState::default();
-                shared_egl.set(None);
+                shared_egl.reset();
             });
         }
 
@@ -637,10 +839,12 @@ impl VideoSurface {
         let egl_make = self.shared_egl.clone();
         let egl_proc = self.shared_egl.clone();
         let egl_bind = self.shared_egl.clone();
+        let egl_flush = self.shared_egl.clone();
+        let cached_flush = Arc::new(std::sync::atomic::AtomicPtr::<c_void>::new(ptr::null_mut()));
 
         let proc_lookup = move |egl: &SharedEglSlot, name: &str| -> *mut c_void {
             if let Ok(guard) = egl.ctx.lock() {
-                if let Some(ctx) = guard.as_ref() {
+                if let Some(Some(ctx)) = guard.as_ref() {
                     return ctx.get_proc_address(name);
                 }
             }
@@ -780,13 +984,14 @@ impl VideoSurface {
                     }
                 }
                 bind_tex(GL_TEXTURE_2D, 0);
+                tracing::info!("libvlc update_output: {width}x{height} fbos={fbo:?} tex={tex:?}");
                 Some(buffer_update.configure(width, height, tex, fbo))
             }),
             make_current: Box::new(move |enter| {
                 let Ok(guard) = egl_make.ctx.lock() else {
                     return false;
                 };
-                match guard.as_ref() {
+                match guard.as_ref().and_then(|o| o.as_ref()) {
                     Some(ctx) => ctx.make_current(enter),
                     None => !enter,
                 }
@@ -799,6 +1004,21 @@ impl VideoSurface {
                     #[allow(clippy::missing_transmute_annotations)]
                     let f: unsafe extern "C" fn(u32, u32) = std::mem::transmute(bind_fbo);
                     f(GL_FRAMEBUFFER, fbo);
+                }
+            }),
+            flush: Box::new(move || unsafe {
+                use std::sync::atomic::Ordering;
+                let mut p = cached_flush.load(Ordering::Acquire);
+                if p.is_null() {
+                    p = proc_lookup(&egl_flush, "glFlush");
+                    if !p.is_null() {
+                        cached_flush.store(p, Ordering::Release);
+                    }
+                }
+                if !p.is_null() {
+                    #[allow(clippy::missing_transmute_annotations)]
+                    let f: unsafe extern "C" fn() = std::mem::transmute(p);
+                    f();
                 }
             }),
             buffer,

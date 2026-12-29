@@ -557,6 +557,7 @@ impl VelaWindow {
         // Save resume timestamp on close
         window.connect_close_request(clone!(#[strong] ctx, move |_| {
             ctx.persist_current_position();
+            ctx.engine.borrow().stop();
             ctx.set_inhibit(false);
             glib::Propagation::Proceed
         }));

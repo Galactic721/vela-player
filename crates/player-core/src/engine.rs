@@ -16,6 +16,7 @@ pub struct GlCallbacks {
     pub make_current: Box<dyn Fn(bool) -> bool + Send>,
     pub get_proc_address: Box<dyn Fn(&str) -> *mut libc::c_void + Send>,
     pub bind_framebuffer: Box<dyn Fn(u32) + Send>,
+    pub flush: Box<dyn Fn() + Send>,
     pub buffer: TripleBufferState,
 }
 
@@ -167,6 +168,7 @@ mod imp {
 
     unsafe extern "C" fn gl_swap(opaque: *mut c_void) {
         let gl = &*(opaque as *const GlCallbacks);
+        (gl.flush)();
         let next_fbo = gl.buffer.swap_render_buffer();
         (gl.bind_framebuffer)(next_fbo);
     }
