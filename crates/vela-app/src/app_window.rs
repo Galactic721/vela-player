@@ -42,8 +42,8 @@ struct AppCtx {
     queue_list: gtk::ListBox,
     recents_list: gtk::ListBox,
     tracks_box: gtk::Box,
-    #[allow(dead_code)]
     video_surface: VideoSurface,
+    gl_attached: Cell<bool>,
     engine: RefCell<PlayerEngine>,
     state: Rc<RefCell<AppState>>,
     playlist: RefCell<Playlist>,
@@ -67,13 +67,6 @@ impl VelaWindow {
         let mut engine = PlayerEngine::new(hw_decode, tx).expect("failed to initialize engine");
 
         let video_surface = VideoSurface::new();
-        #[cfg(feature = "libvlc")]
-        {
-            let gl_cbs = video_surface.build_gl_callbacks();
-            if !engine.attach_gl_callbacks(gl_cbs) {
-                tracing::warn!("libvlc declined OpenGL output callbacks");
-            }
-        }
 
         let max_vol = app_state.borrow().preferences.max_volume_percent as f64;
         let default_vol = app_state.borrow().preferences.default_volume_percent as i32;
@@ -427,6 +420,7 @@ impl VelaWindow {
             recents_list,
             tracks_box,
             video_surface: video_surface.clone(),
+            gl_attached: Cell::new(false),
             engine: RefCell::new(engine),
             state: app_state,
             playlist: RefCell::new(Playlist::new()),
@@ -688,6 +682,37 @@ impl AppCtx {
         self.window.set_title(Some(&format!("{} — Vela", item.title)));
         self.root_stack.set_visible_child_name("player");
         self.bump_osd();
+
+        if !self.video_surface.is_realized() {
+            let this = self.clone();
+            let item = item.clone();
+            let attempts = Rc::new(Cell::new(0u32));
+            glib::timeout_add_local(Duration::from_millis(20), move || {
+                let n = attempts.get() + 1;
+                attempts.set(n);
+                if this.video_surface.is_realized() || n >= 75 {
+                    this.start_item_realized(&item);
+                    return glib::ControlFlow::Break;
+                }
+                glib::ControlFlow::Continue
+            });
+            return;
+        }
+        self.start_item_realized(item);
+    }
+
+    fn start_item_realized(self: &Rc<Self>, item: &PlaylistItem) {
+        #[cfg(feature = "libvlc")]
+        if !self.gl_attached.get() && self.video_surface.is_realized() {
+            let gl_cbs = self.video_surface.build_gl_callbacks();
+            if self.engine.borrow_mut().attach_gl_callbacks(gl_cbs) {
+                self.gl_attached.set(true);
+            } else {
+                tracing::error!("libvlc declined OpenGL/GLES output callbacks");
+            }
+        }
+        #[cfg(not(feature = "libvlc"))]
+        let _ = self.gl_attached.get();
 
         if let Err(err) = self
             .engine

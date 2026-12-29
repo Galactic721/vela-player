@@ -1,17 +1,298 @@
-//! OpenGL video presentation widget backed by `gtk::GLArea` and `player_core::TripleBufferState`.
+//! OpenGL video presentation widget backed by `gtk::GLArea`, a real shared
+//! EGL context, and `player_core::TripleBufferState`.
 //!
-//! Uses `libvlc_video_set_output_callbacks` (VLC 4.0) with triple-buffered RGBA FBOs
-//! so decoded video renders smoothly inside Libadwaita on both Wayland and X11
-//! with floating OSD overlays composited cleanly on top.
+//! Creates a dedicated `EGLContext` sharing GTK4's active context inside
+//! `GtkGLArea::realize` so libvlc 4.0's render thread can safely create/draw
+//! triple-buffered RGBA FBOs on Wayland and X11 without ever calling GL with
+//! no current context.
 
 use glib::prelude::*;
 use gtk::prelude::*;
 use player_core::TripleBufferState;
-use std::cell::RefCell;
-use std::ffi::{c_void, CString};
+use std::cell::{Cell, RefCell};
+use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
+use std::ptr;
 use std::rc::Rc;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
-/// Lightweight runtime-loaded OpenGL functions (resolved via `libepoxy` / `libc::dlsym`).
+// EGL constants
+const EGL_NO_DISPLAY: *mut c_void = ptr::null_mut();
+const EGL_NO_CONTEXT: *mut c_void = ptr::null_mut();
+const EGL_NO_SURFACE: *mut c_void = ptr::null_mut();
+const EGL_TRUE: c_uint = 1;
+const EGL_NONE: c_int = 0x3038;
+const EGL_CONFIG_ID: c_int = 0x3028;
+const EGL_WIDTH: c_int = 0x3057;
+const EGL_HEIGHT: c_int = 0x3056;
+const EGL_CONTEXT_CLIENT_VERSION: c_int = 0x3098;
+const EGL_CONTEXT_MAJOR_VERSION: c_int = 0x3098;
+const EGL_CONTEXT_MINOR_VERSION: c_int = 0x30FB;
+const EGL_CONTEXT_OPENGL_PROFILE_MASK: c_int = 0x30FD;
+const EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT: c_int = 0x0000_0001;
+const EGL_OPENGL_ES_API: c_uint = 0x30A0;
+
+#[allow(non_snake_case, dead_code)]
+struct EglFns {
+    eglGetCurrentDisplay: unsafe extern "C" fn() -> *mut c_void,
+    eglGetCurrentContext: unsafe extern "C" fn() -> *mut c_void,
+    eglQueryAPI: unsafe extern "C" fn() -> c_uint,
+    eglBindAPI: unsafe extern "C" fn(c_uint) -> c_uint,
+    eglQueryContext: unsafe extern "C" fn(*mut c_void, *mut c_void, c_int, *mut c_int) -> c_uint,
+    eglChooseConfig:
+        unsafe extern "C" fn(*mut c_void, *const c_int, *mut *mut c_void, c_int, *mut c_int) -> c_uint,
+    eglCreateContext:
+        unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *const c_int) -> *mut c_void,
+    eglCreatePbufferSurface:
+        unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_int) -> *mut c_void,
+    eglMakeCurrent:
+        unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void) -> c_uint,
+    eglDestroyContext: unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_uint,
+    eglDestroySurface: unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_uint,
+    eglGetProcAddress: unsafe extern "C" fn(*const c_char) -> *mut c_void,
+    eglGetError: unsafe extern "C" fn() -> c_int,
+}
+
+unsafe fn dlsym_lib(handle: *mut c_void, name: &str) -> *mut c_void {
+    let Ok(c) = CString::new(name) else {
+        return ptr::null_mut();
+    };
+    let p = libc::dlsym(handle, c.as_ptr());
+    if !p.is_null() {
+        return p;
+    }
+    libc::dlsym(libc::RTLD_DEFAULT, c.as_ptr())
+}
+
+impl EglFns {
+    unsafe fn load() -> Option<Self> {
+        let lib_name = CString::new("libEGL.so.1").ok()?;
+        let handle = libc::dlopen(lib_name.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
+        let search = if handle.is_null() {
+            libc::RTLD_DEFAULT
+        } else {
+            handle
+        };
+        macro_rules! sym {
+            ($name:ident) => {{
+                let p = dlsym_lib(search, stringify!($name));
+                if p.is_null() {
+                    tracing::error!("missing EGL symbol: {}", stringify!($name));
+                    return None;
+                }
+                #[allow(clippy::missing_transmute_annotations)]
+                std::mem::transmute(p)
+            }};
+        }
+        Some(Self {
+            eglGetCurrentDisplay: sym!(eglGetCurrentDisplay),
+            eglGetCurrentContext: sym!(eglGetCurrentContext),
+            eglQueryAPI: sym!(eglQueryAPI),
+            eglBindAPI: sym!(eglBindAPI),
+            eglQueryContext: sym!(eglQueryContext),
+            eglChooseConfig: sym!(eglChooseConfig),
+            eglCreateContext: sym!(eglCreateContext),
+            eglCreatePbufferSurface: sym!(eglCreatePbufferSurface),
+            eglMakeCurrent: sym!(eglMakeCurrent),
+            eglDestroyContext: sym!(eglDestroyContext),
+            eglDestroySurface: sym!(eglDestroySurface),
+            eglGetProcAddress: sym!(eglGetProcAddress),
+            eglGetError: sym!(eglGetError),
+        })
+    }
+}
+
+/// Shared EGL context owned specifically by libvlc 4.0's rendering thread.
+struct SharedEglContext {
+    egl: EglFns,
+    display: *mut c_void,
+    context: *mut c_void,
+    surface: *mut c_void,
+    api: c_uint,
+}
+
+// SAFETY: EGLContext & EGLSurface are only bound/used on libvlc's single render
+// thread after creation inside GtkGLArea::realize, and destroyed only on Drop.
+unsafe impl Send for SharedEglContext {}
+unsafe impl Sync for SharedEglContext {}
+
+impl SharedEglContext {
+    /// Must be called on the GTK main thread right after `area.make_current()`.
+    unsafe fn create_from_current() -> Option<Self> {
+        let egl = EglFns::load()?;
+        let display = (egl.eglGetCurrentDisplay)();
+        let share_ctx = (egl.eglGetCurrentContext)();
+        if display == EGL_NO_DISPLAY || share_ctx == EGL_NO_CONTEXT {
+            tracing::error!("EGL display or GTK context is not current in GtkGLArea::realize");
+            return None;
+        }
+        let api = (egl.eglQueryAPI)();
+        let mut config_id: c_int = 0;
+        let mut config: *mut c_void = ptr::null_mut();
+        let mut num_cfg: c_int = 0;
+        if (egl.eglQueryContext)(display, share_ctx, EGL_CONFIG_ID, &mut config_id) == EGL_TRUE {
+            let cfg_attrs = [EGL_CONFIG_ID, config_id, EGL_NONE];
+            let _ = (egl.eglChooseConfig)(display, cfg_attrs.as_ptr(), &mut config, 1, &mut num_cfg);
+        }
+        if config.is_null() || num_cfg < 1 {
+            tracing::error!("failed to look up matching EGLConfig (config_id={config_id})");
+            return None;
+        }
+
+        let context = if api == EGL_OPENGL_ES_API {
+            let es3 = [EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE];
+            let mut c = (egl.eglCreateContext)(display, config, share_ctx, es3.as_ptr());
+            if c == EGL_NO_CONTEXT {
+                let es2 = [EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE];
+                c = (egl.eglCreateContext)(display, config, share_ctx, es2.as_ptr());
+            }
+            c
+        } else {
+            let gl33 = [
+                EGL_CONTEXT_MAJOR_VERSION,
+                3,
+                EGL_CONTEXT_MINOR_VERSION,
+                3,
+                EGL_CONTEXT_OPENGL_PROFILE_MASK,
+                EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT,
+                EGL_NONE,
+            ];
+            let mut c = (egl.eglCreateContext)(display, config, share_ctx, gl33.as_ptr());
+            if c == EGL_NO_CONTEXT {
+                let fallback = [EGL_NONE];
+                c = (egl.eglCreateContext)(display, config, share_ctx, fallback.as_ptr());
+            }
+            c
+        };
+
+        if context == EGL_NO_CONTEXT {
+            tracing::error!(
+                "eglCreateContext failed for shared libvlc context (err=0x{:x})",
+                (egl.eglGetError)()
+            );
+            return None;
+        }
+
+        // Prefer a tiny 1x1 pbuffer so we don't depend on surfaceless extension.
+        let pb_attrs = [EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE];
+        let surface = (egl.eglCreatePbufferSurface)(display, config, pb_attrs.as_ptr());
+        if surface == EGL_NO_SURFACE {
+            tracing::warn!(
+                "pbuffer creation returned EGL_NO_SURFACE (err=0x{:x}); falling back to surfaceless",
+                (egl.eglGetError)()
+            );
+        }
+
+        tracing::info!(
+            "Created shared EGL context for libvlc (api={})",
+            if api == EGL_OPENGL_ES_API { "GLES" } else { "OpenGL" }
+        );
+        Some(Self {
+            egl,
+            display,
+            context,
+            surface,
+            api,
+        })
+    }
+
+    fn is_gles(&self) -> bool {
+        self.api == EGL_OPENGL_ES_API
+    }
+
+    #[allow(dead_code)]
+    fn make_current(&self, enter: bool) -> bool {
+        unsafe {
+            if enter {
+                let _ = (self.egl.eglBindAPI)(self.api);
+                let ok = (self.egl.eglMakeCurrent)(
+                    self.display,
+                    self.surface,
+                    self.surface,
+                    self.context,
+                ) == EGL_TRUE;
+                if !ok {
+                    tracing::error!(
+                        "eglMakeCurrent(true) failed (err=0x{:x})",
+                        (self.egl.eglGetError)()
+                    );
+                }
+                ok
+            } else {
+                (self.egl.eglMakeCurrent)(
+                    self.display,
+                    EGL_NO_SURFACE,
+                    EGL_NO_SURFACE,
+                    EGL_NO_CONTEXT,
+                ) == EGL_TRUE
+            }
+        }
+    }
+
+    fn get_proc_address(&self, name: &str) -> *mut c_void {
+        let Ok(c) = CString::new(name) else {
+            return ptr::null_mut();
+        };
+        unsafe {
+            let p = (self.egl.eglGetProcAddress)(c.as_ptr());
+            if !p.is_null() {
+                return p;
+            }
+            libc::dlsym(libc::RTLD_DEFAULT, c.as_ptr())
+        }
+    }
+}
+
+impl Drop for SharedEglContext {
+    fn drop(&mut self) {
+        unsafe {
+            if self.surface != EGL_NO_SURFACE {
+                let _ = (self.egl.eglDestroySurface)(self.display, self.surface);
+            }
+            if self.context != EGL_NO_CONTEXT {
+                let _ = (self.egl.eglDestroyContext)(self.display, self.context);
+            }
+        }
+    }
+}
+
+struct SharedEglSlot {
+    ctx: Mutex<Option<SharedEglContext>>,
+    ready: Condvar,
+}
+
+impl SharedEglSlot {
+    fn new() -> Self {
+        Self {
+            ctx: Mutex::new(None),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn set(&self, ctx: Option<SharedEglContext>) {
+        if let Ok(mut guard) = self.ctx.lock() {
+            *guard = ctx;
+            self.ready.notify_all();
+        }
+    }
+
+    #[allow(dead_code)]
+    fn wait_ready(&self, timeout: Duration) -> bool {
+        let Ok(guard) = self.ctx.lock() else {
+            return false;
+        };
+        if guard.is_some() {
+            return true;
+        }
+        let (guard, _) = self
+            .ready
+            .wait_timeout_while(guard, timeout, |c| c.is_none())
+            .unwrap_or_else(|e| e.into_inner());
+        guard.is_some()
+    }
+}
+
+/// Lightweight runtime-loaded OpenGL functions for GTK's `GtkGLArea::render`.
 #[allow(non_snake_case)]
 struct GlFns {
     glClearColor: unsafe extern "C" fn(f32, f32, f32, f32),
@@ -23,6 +304,8 @@ struct GlFns {
     glCreateShader: unsafe extern "C" fn(u32) -> u32,
     glShaderSource: unsafe extern "C" fn(u32, i32, *const *const i8, *const i32),
     glCompileShader: unsafe extern "C" fn(u32),
+    glGetShaderiv: unsafe extern "C" fn(u32, u32, *mut i32),
+    glGetShaderInfoLog: unsafe extern "C" fn(u32, i32, *mut i32, *mut i8),
     glCreateProgram: unsafe extern "C" fn() -> u32,
     glAttachShader: unsafe extern "C" fn(u32, u32),
     glLinkProgram: unsafe extern "C" fn(u32),
@@ -36,20 +319,23 @@ struct GlFns {
     glDeleteVertexArrays: unsafe extern "C" fn(i32, *const u32),
 }
 
-unsafe fn load_symbol(name: &str) -> *mut c_void {
+unsafe fn load_gl_symbol(name: &str) -> *mut c_void {
     let Ok(c) = CString::new(name) else {
-        return std::ptr::null_mut();
+        return ptr::null_mut();
     };
-    // RTLD_DEFAULT finds symbols already loaded by GTK4 / libepoxy / libGL.
     libc::dlsym(libc::RTLD_DEFAULT, c.as_ptr())
 }
 
 impl GlFns {
-    unsafe fn load() -> Option<Self> {
+    unsafe fn load_with(lookup: &dyn Fn(&str) -> *mut c_void) -> Option<Self> {
         macro_rules! sym {
             ($name:ident) => {{
-                let p = load_symbol(stringify!($name));
+                let mut p = lookup(stringify!($name));
                 if p.is_null() {
+                    p = load_gl_symbol(stringify!($name));
+                }
+                if p.is_null() {
+                    tracing::error!("missing GL symbol: {}", stringify!($name));
                     return None;
                 }
                 #[allow(clippy::missing_transmute_annotations)]
@@ -66,6 +352,8 @@ impl GlFns {
             glCreateShader: sym!(glCreateShader),
             glShaderSource: sym!(glShaderSource),
             glCompileShader: sym!(glCompileShader),
+            glGetShaderiv: sym!(glGetShaderiv),
+            glGetShaderInfoLog: sym!(glGetShaderInfoLog),
             glCreateProgram: sym!(glCreateProgram),
             glAttachShader: sym!(glAttachShader),
             glLinkProgram: sym!(glLinkProgram),
@@ -86,19 +374,38 @@ const GL_TEXTURE_2D: u32 = 0x0DE1;
 const GL_TEXTURE0: u32 = 0x84C0;
 const GL_VERTEX_SHADER: u32 = 0x8B31;
 const GL_FRAGMENT_SHADER: u32 = 0x8B30;
+const GL_COMPILE_STATUS: u32 = 0x8B81;
 const GL_TRIANGLE_STRIP: u32 = 0x0005;
 
-// Fullscreen triangle-strip vertex shader (no VBO needed in GL 3.3+).
-const VERT_SRC: &str = r#"#version 330 core
+const VERT_SRC_GL33: &str = r#"#version 330 core
 out vec2 v_uv;
 void main() {
-    vec2 pos = vec2((gl_VertexID & 1) * 2.0 - 1.0, (gl_VertexID >> 1) * 2.0 - 1.0);
+    vec2 pos = vec2(float(gl_VertexID & 1) * 2.0 - 1.0, float(gl_VertexID >> 1) * 2.0 - 1.0);
     v_uv = vec2((pos.x + 1.0) * 0.5, 1.0 - (pos.y + 1.0) * 0.5);
     gl_Position = vec4(pos, 0.0, 1.0);
 }
 "#;
 
-const FRAG_SRC: &str = r#"#version 330 core
+const FRAG_SRC_GL33: &str = r#"#version 330 core
+in vec2 v_uv;
+out vec4 frag_color;
+uniform sampler2D u_tex;
+void main() {
+    frag_color = texture(u_tex, v_uv);
+}
+"#;
+
+const VERT_SRC_GLES3: &str = r#"#version 300 es
+out vec2 v_uv;
+void main() {
+    vec2 pos = vec2(float(gl_VertexID & 1) * 2.0 - 1.0, float(gl_VertexID >> 1) * 2.0 - 1.0);
+    v_uv = vec2((pos.x + 1.0) * 0.5, 1.0 - (pos.y + 1.0) * 0.5);
+    gl_Position = vec4(pos, 0.0, 1.0);
+}
+"#;
+
+const FRAG_SRC_GLES3: &str = r#"#version 300 es
+precision mediump float;
 in vec2 v_uv;
 out vec4 frag_color;
 uniform sampler2D u_tex;
@@ -130,6 +437,11 @@ pub struct VideoSurface {
     area: gtk::GLArea,
     #[allow(dead_code)]
     buffer: TripleBufferState,
+    #[allow(dead_code)]
+    shared_egl: Arc<SharedEglSlot>,
+    #[allow(dead_code)]
+    is_gles: Rc<Cell<bool>>,
+    realized: Rc<Cell<bool>>,
 }
 
 impl VideoSurface {
@@ -141,21 +453,24 @@ impl VideoSurface {
             .has_stencil_buffer(false)
             .has_depth_buffer(false)
             .build();
+        area.set_allowed_apis(gtk::gdk::GLAPI::GL | gtk::gdk::GLAPI::GLES);
         area.add_css_class("video-stage");
 
         let buffer = TripleBufferState::new();
+        let shared_egl = Arc::new(SharedEglSlot::new());
+        let is_gles = Rc::new(Cell::new(false));
+        let realized = Rc::new(Cell::new(false));
         let renderer = Rc::new(RefCell::new(RendererState::default()));
 
         {
             use std::sync::atomic::{AtomicBool, Ordering};
-            use std::sync::Arc;
             let dirty = Arc::new(AtomicBool::new(false));
             let dirty_cb = dirty.clone();
             buffer.set_frame_ready_callback(move || {
                 dirty_cb.store(true, Ordering::Release);
             });
             let weak_area = area.downgrade();
-            glib::timeout_add_local(std::time::Duration::from_millis(8), move || {
+            glib::timeout_add_local(Duration::from_millis(8), move || {
                 let Some(a) = weak_area.upgrade() else {
                     return glib::ControlFlow::Break;
                 };
@@ -168,15 +483,39 @@ impl VideoSurface {
 
         {
             let renderer = renderer.clone();
+            let shared_egl = shared_egl.clone();
+            let is_gles = is_gles.clone();
+            let realized = realized.clone();
             area.connect_realize(move |area| {
                 area.make_current();
-                if area.error().is_some() {
+                if let Some(err) = area.error() {
+                    tracing::error!("GtkGLArea realize error: {err}");
                     return;
                 }
+                let egl_ctx = unsafe { SharedEglContext::create_from_current() };
+                let use_gles = egl_ctx.as_ref().map(|c| c.is_gles()).unwrap_or_else(|| {
+                    area.context()
+                        .map(|c| c.api().contains(gtk::gdk::GLAPI::GLES))
+                        .unwrap_or(false)
+                });
+                is_gles.set(use_gles);
+
+                let lookup = |name: &str| {
+                    egl_ctx
+                        .as_ref()
+                        .map(|c| c.get_proc_address(name))
+                        .unwrap_or(ptr::null_mut())
+                };
+
                 unsafe {
-                    if let Some(fns) = GlFns::load() {
-                        let vs = compile_shader(&fns, GL_VERTEX_SHADER, VERT_SRC);
-                        let fs = compile_shader(&fns, GL_FRAGMENT_SHADER, FRAG_SRC);
+                    if let Some(fns) = GlFns::load_with(&lookup) {
+                        let (vs_src, fs_src) = if use_gles {
+                            (VERT_SRC_GLES3, FRAG_SRC_GLES3)
+                        } else {
+                            (VERT_SRC_GL33, FRAG_SRC_GL33)
+                        };
+                        let vs = compile_shader(&fns, GL_VERTEX_SHADER, vs_src);
+                        let fs = compile_shader(&fns, GL_FRAGMENT_SHADER, fs_src);
                         let program = (fns.glCreateProgram)();
                         (fns.glAttachShader)(program, vs);
                         (fns.glAttachShader)(program, fs);
@@ -198,12 +537,18 @@ impl VideoSurface {
                         };
                     }
                 }
+
+                shared_egl.set(egl_ctx);
+                realized.set(true);
             });
         }
 
         {
             let renderer = renderer.clone();
+            let shared_egl = shared_egl.clone();
+            let realized = realized.clone();
             area.connect_unrealize(move |area| {
+                realized.set(false);
                 area.make_current();
                 let mut st = renderer.borrow_mut();
                 if let Some(fns) = &st.fns {
@@ -217,6 +562,7 @@ impl VideoSurface {
                     }
                 }
                 *st = RendererState::default();
+                shared_egl.set(None);
             });
         }
 
@@ -238,7 +584,6 @@ impl VideoSurface {
                     (fns.glClear)(GL_COLOR_BUFFER_BIT);
 
                     if let Some((tex, vw, vh)) = buffer.display_texture() {
-                        // Compute letterboxed viewport preserving video aspect ratio.
                         let (vx, vy, draw_w, draw_h) = fit_rect(w, h, vw as i32, vh as i32);
                         (fns.glViewport)(vx, vy, draw_w, draw_h);
                         (fns.glUseProgram)(st.program);
@@ -257,11 +602,21 @@ impl VideoSurface {
             });
         }
 
-        Self { area, buffer }
+        Self {
+            area,
+            buffer,
+            shared_egl,
+            is_gles,
+            realized,
+        }
     }
 
     pub fn widget(&self) -> &gtk::GLArea {
         &self.area
+    }
+
+    pub fn is_realized(&self) -> bool {
+        self.realized.get()
     }
 
     #[allow(dead_code)]
@@ -269,37 +624,58 @@ impl VideoSurface {
         &self.buffer
     }
 
-    /// Creates libvlc 4.0 OpenGL output callbacks bound to this surface's triple buffer.
-    ///
-    /// Note: For production Wayland/X11 multi-threaded GL rendering, supply a dedicated
-    /// shared EGL/GLX context created against `area.context()` so libvlc's thread can
-    /// render concurrently without touching GTK's main thread context.
+    /// Creates libvlc 4.0 OpenGL/GLES2 output callbacks bound to the real shared EGL context.
     #[cfg(feature = "libvlc")]
     pub fn build_gl_callbacks(&self) -> player_core::GlCallbacks {
         let buffer = self.buffer.clone();
         let buffer_cleanup = self.buffer.clone();
         let buffer_update = self.buffer.clone();
 
-        player_core::GlCallbacks {
-            setup: Box::new(|| true),
-            cleanup: Box::new(move || {
-                if let Some((tex, fbo)) = buffer_cleanup.take_for_cleanup() {
-                    unsafe {
-                        let del_tex = load_symbol("glDeleteTextures");
-                        let del_fbo = load_symbol("glDeleteFramebuffers");
-                        if !del_tex.is_null() {
-                            let f: unsafe extern "C" fn(i32, *const u32) =
-                                std::mem::transmute(del_tex);
-                            f(3, tex.as_ptr());
-                        }
-                        if !del_fbo.is_null() {
-                            let f: unsafe extern "C" fn(i32, *const u32) =
-                                std::mem::transmute(del_fbo);
-                            f(3, fbo.as_ptr());
-                        }
+        let egl_setup = self.shared_egl.clone();
+        let egl_cleanup = self.shared_egl.clone();
+        let egl_update = self.shared_egl.clone();
+        let egl_make = self.shared_egl.clone();
+        let egl_proc = self.shared_egl.clone();
+        let egl_bind = self.shared_egl.clone();
+
+        let proc_lookup = move |egl: &SharedEglSlot, name: &str| -> *mut c_void {
+            if let Ok(guard) = egl.ctx.lock() {
+                if let Some(ctx) = guard.as_ref() {
+                    return ctx.get_proc_address(name);
+                }
+            }
+            unsafe { load_gl_symbol(name) }
+        };
+
+        let cleanup_fn = move |buf: &TripleBufferState, egl: &SharedEglSlot| {
+            if let Some((tex, fbo)) = buf.take_for_cleanup() {
+                unsafe {
+                    let del_tex = proc_lookup(egl, "glDeleteTextures");
+                    let del_fbo = proc_lookup(egl, "glDeleteFramebuffers");
+                    if !del_tex.is_null() {
+                        #[allow(clippy::missing_transmute_annotations)]
+                        let f: unsafe extern "C" fn(i32, *const u32) = std::mem::transmute(del_tex);
+                        f(3, tex.as_ptr());
+                    }
+                    if !del_fbo.is_null() {
+                        #[allow(clippy::missing_transmute_annotations)]
+                        let f: unsafe extern "C" fn(i32, *const u32) = std::mem::transmute(del_fbo);
+                        f(3, fbo.as_ptr());
                     }
                 }
+            }
+        };
+
+        player_core::GlCallbacks {
+            use_gles: self.is_gles.get(),
+            setup: Box::new(move || {
+                let ok = egl_setup.wait_ready(Duration::from_secs(3));
+                if !ok {
+                    tracing::error!("libvlc GL setup timed out waiting for shared EGL context");
+                }
+                ok
             }),
+            cleanup: Box::new(move || cleanup_fn(&buffer_cleanup, &egl_cleanup)),
             update_output: Box::new(move |width, height| unsafe {
                 const GL_RGBA: i32 = 0x1908;
                 const GL_UNSIGNED_BYTE: u32 = 0x1401;
@@ -313,14 +689,17 @@ impl VideoSurface {
                 const GL_COLOR_ATTACHMENT0: u32 = 0x8CE0;
                 const GL_FRAMEBUFFER_COMPLETE: u32 = 0x8CD5;
 
-                let gen_tex = load_symbol("glGenTextures");
-                let bind_tex = load_symbol("glBindTexture");
-                let tex_img = load_symbol("glTexImage2D");
-                let tex_param = load_symbol("glTexParameteri");
-                let gen_fbo = load_symbol("glGenFramebuffers");
-                let bind_fbo = load_symbol("glBindFramebuffer");
-                let fbo_tex = load_symbol("glFramebufferTexture2D");
-                let check_fbo = load_symbol("glCheckFramebufferStatus");
+                // Release any previous resolution textures cleanly first.
+                cleanup_fn(&buffer_update, &egl_update);
+
+                let gen_tex = proc_lookup(&egl_update, "glGenTextures");
+                let bind_tex = proc_lookup(&egl_update, "glBindTexture");
+                let tex_img = proc_lookup(&egl_update, "glTexImage2D");
+                let tex_param = proc_lookup(&egl_update, "glTexParameteri");
+                let gen_fbo = proc_lookup(&egl_update, "glGenFramebuffers");
+                let bind_fbo = proc_lookup(&egl_update, "glBindFramebuffer");
+                let fbo_tex = proc_lookup(&egl_update, "glFramebufferTexture2D");
+                let check_fbo = proc_lookup(&egl_update, "glCheckFramebufferStatus");
 
                 if gen_tex.is_null()
                     || bind_tex.is_null()
@@ -331,11 +710,15 @@ impl VideoSurface {
                     || fbo_tex.is_null()
                     || check_fbo.is_null()
                 {
+                    tracing::error!("missing GL FBO symbols during libvlc update_output");
                     return None;
                 }
 
+                #[allow(clippy::missing_transmute_annotations)]
                 let gen_tex: unsafe extern "C" fn(i32, *mut u32) = std::mem::transmute(gen_tex);
+                #[allow(clippy::missing_transmute_annotations)]
                 let bind_tex: unsafe extern "C" fn(u32, u32) = std::mem::transmute(bind_tex);
+                #[allow(clippy::missing_transmute_annotations)]
                 let tex_img: unsafe extern "C" fn(
                     u32,
                     i32,
@@ -347,11 +730,16 @@ impl VideoSurface {
                     u32,
                     *const c_void,
                 ) = std::mem::transmute(tex_img);
+                #[allow(clippy::missing_transmute_annotations)]
                 let tex_param: unsafe extern "C" fn(u32, u32, i32) = std::mem::transmute(tex_param);
+                #[allow(clippy::missing_transmute_annotations)]
                 let gen_fbo: unsafe extern "C" fn(i32, *mut u32) = std::mem::transmute(gen_fbo);
+                #[allow(clippy::missing_transmute_annotations)]
                 let bind_fbo: unsafe extern "C" fn(u32, u32) = std::mem::transmute(bind_fbo);
+                #[allow(clippy::missing_transmute_annotations)]
                 let fbo_tex: unsafe extern "C" fn(u32, u32, u32, u32, i32) =
                     std::mem::transmute(fbo_tex);
+                #[allow(clippy::missing_transmute_annotations)]
                 let check_fbo: unsafe extern "C" fn(u32) -> u32 = std::mem::transmute(check_fbo);
 
                 let mut tex = [0u32; 3];
@@ -370,7 +758,7 @@ impl VideoSurface {
                         0,
                         GL_RGBA as u32,
                         GL_UNSIGNED_BYTE,
-                        std::ptr::null(),
+                        ptr::null(),
                     );
                     tex_param(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
                     tex_param(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
@@ -385,22 +773,30 @@ impl VideoSurface {
                         tex[i],
                         0,
                     );
-                    if check_fbo(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE {
+                    let status = check_fbo(GL_FRAMEBUFFER);
+                    if status != GL_FRAMEBUFFER_COMPLETE {
+                        tracing::error!("incomplete FBO for libvlc output: 0x{status:x}");
                         return None;
                     }
                 }
                 bind_tex(GL_TEXTURE_2D, 0);
                 Some(buffer_update.configure(width, height, tex, fbo))
             }),
-            make_current: Box::new(|_enter| {
-                // Dedicated shared EGL/GLX context hookup point (wired per display server).
-                true
+            make_current: Box::new(move |enter| {
+                let Ok(guard) = egl_make.ctx.lock() else {
+                    return false;
+                };
+                match guard.as_ref() {
+                    Some(ctx) => ctx.make_current(enter),
+                    None => !enter,
+                }
             }),
-            get_proc_address: Box::new(|name| unsafe { load_symbol(name) }),
-            bind_framebuffer: Box::new(|fbo| unsafe {
+            get_proc_address: Box::new(move |name| proc_lookup(&egl_proc, name)),
+            bind_framebuffer: Box::new(move |fbo| unsafe {
                 const GL_FRAMEBUFFER: u32 = 0x8D40;
-                let bind_fbo = load_symbol("glBindFramebuffer");
+                let bind_fbo = proc_lookup(&egl_bind, "glBindFramebuffer");
                 if !bind_fbo.is_null() {
+                    #[allow(clippy::missing_transmute_annotations)]
                     let f: unsafe extern "C" fn(u32, u32) = std::mem::transmute(bind_fbo);
                     f(GL_FRAMEBUFFER, fbo);
                 }
@@ -414,8 +810,19 @@ unsafe fn compile_shader(fns: &GlFns, kind: u32, src: &str) -> u32 {
     let shader = (fns.glCreateShader)(kind);
     let c_src = CString::new(src).unwrap();
     let ptr = c_src.as_ptr();
-    (fns.glShaderSource)(shader, 1, &ptr, std::ptr::null());
+    (fns.glShaderSource)(shader, 1, &ptr, ptr::null());
     (fns.glCompileShader)(shader);
+    let mut ok: i32 = 0;
+    (fns.glGetShaderiv)(shader, GL_COMPILE_STATUS, &mut ok);
+    if ok == 0 {
+        let mut buf = vec![0u8; 512];
+        let mut len: i32 = 0;
+        (fns.glGetShaderInfoLog)(shader, buf.len() as i32, &mut len, buf.as_mut_ptr() as *mut i8);
+        let msg = CStr::from_bytes_until_nul(&buf)
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| String::from_utf8_lossy(&buf[..len.max(0) as usize]).into_owned());
+        tracing::error!("GL shader compile error: {msg}");
+    }
     shader
 }
 

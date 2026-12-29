@@ -9,6 +9,7 @@ use std::sync::mpsc::Sender;
 /// framebuffer allocation closures backed by its shared EGL/GL context.
 #[cfg(feature = "libvlc")]
 pub struct GlCallbacks {
+    pub use_gles: bool,
     pub setup: Box<dyn Fn() -> bool + Send>,
     pub cleanup: Box<dyn Fn() + Send>,
     pub update_output: Box<dyn Fn(u32, u32) -> Option<u32> + Send>,
@@ -271,11 +272,16 @@ mod imp {
         }
 
         pub fn attach_gl_callbacks(&mut self, callbacks: GlCallbacks) -> bool {
+            let engine = if callbacks.use_gles {
+                libvlc_video_engine_t::libvlc_video_engine_gles2
+            } else {
+                libvlc_video_engine_t::libvlc_video_engine_opengl
+            };
             let boxed = Box::new(callbacks);
             let ok = unsafe {
                 libvlc_video_set_output_callbacks(
                     self.player,
-                    libvlc_video_engine_t::libvlc_video_engine_opengl,
+                    engine,
                     Some(gl_setup),
                     Some(gl_cleanup),
                     None,
