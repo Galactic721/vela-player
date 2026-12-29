@@ -42,6 +42,7 @@ struct AppCtx {
     queue_list: gtk::ListBox,
     recents_list: gtk::ListBox,
     tracks_box: gtk::Box,
+    #[allow(dead_code)]
     video_surface: VideoSurface,
     engine: RefCell<PlayerEngine>,
     state: Rc<RefCell<AppState>>,
@@ -62,6 +63,7 @@ impl VelaWindow {
 
         let (tx, rx) = mpsc::channel::<PlayerEvent>();
         let hw_decode = app_state.borrow().preferences.hardware_decoding;
+        #[allow(unused_mut)]
         let mut engine = PlayerEngine::new(hw_decode, tx).expect("failed to initialize engine");
 
         let video_surface = VideoSurface::new();

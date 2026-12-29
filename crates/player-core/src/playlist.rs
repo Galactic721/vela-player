@@ -126,6 +126,7 @@ impl Playlist {
         self.current_item()
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Option<&PlaylistItem> {
         let next_idx = self.current? + 1;
         if next_idx < self.items.len() {

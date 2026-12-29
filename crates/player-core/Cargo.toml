@@ -7,7 +7,7 @@ description = "Safe Rust playback core, playlist, state persistence, and OpenGL 
 
 [features]
 default = ["libvlc"]
-libvlc = ["dep:libvlc-sys"]
+libvlc = ["dep:libvlc-sys", "dep:url"]
 mock = []
 
 [dependencies]
@@ -17,4 +17,4 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 dirs.workspace = true
-url.workspace = true
+url = { workspace = true, optional = true }

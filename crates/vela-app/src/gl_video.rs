@@ -127,6 +127,7 @@ impl Default for RendererState {
 #[derive(Clone)]
 pub struct VideoSurface {
     area: gtk::GLArea,
+    #[allow(dead_code)]
     buffer: TripleBufferState,
 }
 
@@ -262,6 +263,7 @@ impl VideoSurface {
         &self.area
     }
 
+    #[allow(dead_code)]
     pub fn buffer(&self) -> &TripleBufferState {
         &self.buffer
     }
