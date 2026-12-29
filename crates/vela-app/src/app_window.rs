@@ -94,7 +94,9 @@ struct AppCtx {
     queue_list: gtk::ListBox,
     recents_list: gtk::ListBox,
     tracks_box: gtk::Box,
+    tracks_btn: gtk::MenuButton,
     tracks_popover: gtk::Popover,
+    menu_btn: gtk::MenuButton,
     video_surface: VideoSurface,
     gl_attached: Cell<bool>,
     engine: RefCell<PlayerEngine>,
@@ -338,6 +340,7 @@ impl VelaWindow {
         let aspect_btn = gtk::MenuButton::builder()
             .label("Auto")
             .popover(&aspect_popover)
+            .direction(gtk::ArrowType::Up)
             .tooltip_text("Aspect ratio & Fill (C)")
             .build();
         aspect_btn.add_css_class("osd-pill-btn");
@@ -356,6 +359,7 @@ impl VelaWindow {
         let tracks_btn = gtk::MenuButton::builder()
             .icon_name("media-view-subtitles-symbolic")
             .popover(&tracks_popover)
+            .direction(gtk::ArrowType::Up)
             .tooltip_text("Audio & Subtitles")
             .build();
         tracks_btn.add_css_class("osd-btn");
@@ -374,6 +378,7 @@ impl VelaWindow {
         let speed_btn = gtk::MenuButton::builder()
             .label("1×")
             .popover(&speed_popover)
+            .direction(gtk::ArrowType::Up)
             .tooltip_text("Playback speed ([ / ])")
             .build();
         speed_btn.add_css_class("osd-pill-btn");
@@ -530,7 +535,9 @@ impl VelaWindow {
             queue_list,
             recents_list,
             tracks_box,
+            tracks_btn: tracks_btn.clone(),
             tracks_popover: tracks_popover.clone(),
+            menu_btn: menu_btn.clone(),
             video_surface: video_surface.clone(),
             gl_attached: Cell::new(false),
             engine: RefCell::new(engine),
@@ -665,10 +672,9 @@ impl VelaWindow {
         }));
         motion.connect_leave(clone!(#[strong] ctx, move |_| {
             ctx.hover_zone.set(HoverZone::None);
-            if ctx.playback_state.get() == PlaybackState::Playing && ctx.open_popovers.get() == 0 {
-                ctx.osd_revealer.set_reveal_child(false);
-                ctx.header_revealer.set_reveal_child(false);
-            }
+            // Do not hide immediately on leave: moving the pointer from the dock
+            // into a GtkPopover subsurface fires `leave` before `show`/`map`,
+            // which would otherwise collapse the popover right as you click it.
         }));
         video_overlay.add_controller(motion);
 
@@ -1629,6 +1635,17 @@ impl AppCtx {
         }
     }
 
+    fn any_popover_open(&self) -> bool {
+        self.open_popovers.get() > 0
+            || self.speed_btn.is_active()
+            || self.aspect_btn.is_active()
+            || self.tracks_btn.is_active()
+            || self.menu_btn.is_active()
+            || self.speed_popover.is_visible()
+            || self.aspect_popover.is_visible()
+            || self.tracks_popover.is_visible()
+    }
+
     fn on_pointer_motion(&self, y: f64) {
         self.last_activity.set(Instant::now());
         self.set_cursor_hidden(false);
@@ -1643,9 +1660,22 @@ impl AppCtx {
         };
         self.hover_zone.set(zone);
 
-        if self.playback_state.get() != PlaybackState::Playing || self.open_popovers.get() > 0 {
-            self.header_revealer.set_reveal_child(true);
-            self.osd_revealer.set_reveal_child(true);
+        if self.playback_state.get() != PlaybackState::Playing || self.any_popover_open() {
+            self.header_revealer.set_reveal_child(
+                self.playback_state.get() != PlaybackState::Playing
+                    || self.menu_btn.is_active()
+                    || zone == HoverZone::Top,
+            );
+            self.osd_revealer.set_reveal_child(
+                self.playback_state.get() != PlaybackState::Playing
+                    || self.speed_btn.is_active()
+                    || self.aspect_btn.is_active()
+                    || self.tracks_btn.is_active()
+                    || self.speed_popover.is_visible()
+                    || self.aspect_popover.is_visible()
+                    || self.tracks_popover.is_visible()
+                    || zone == HoverZone::Bottom,
+            );
             return;
         }
 
@@ -1700,7 +1730,7 @@ impl AppCtx {
         }
 
         if self.playback_state.get() == PlaybackState::Playing
-            && self.open_popovers.get() == 0
+            && !self.any_popover_open()
             && !self.split_view.shows_sidebar()
             && self.last_activity.get().elapsed() >= OSD_HIDE_DELAY
         {
