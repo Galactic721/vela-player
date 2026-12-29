@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.OWNER.Vela</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>Vela</name>
+  <summary>Minimal, modern media player</summary>
+  <description>
+    <p>
+      Vela is a sleek, distraction-free media player written in Rust with GTK4 and Libadwaita,
+      powered by a stripped-down libvlc 4.0 playback engine.
+    </p>
+    <ul>
+      <li>Auto-hiding floating OSD controls and dark-first Libadwaita design</li>
+      <li>Drag-and-drop media and external subtitle files (.srt, .ass, .vtt)</li>
+      <li>Resume playback, recent files, and automatic folder queue discovery</li>
+      <li>Hardware-accelerated decoding via VA-API / NVDEC</li>
+      <li>Zero bloat: no legacy skins, Lua servers, TV tuners, disc menus, equalizer, or Chromecast</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">io.github.OWNER.Vela.desktop</launchable>
+  <url type="homepage">https://github.com/OWNER/vela-player</url>
+  <url type="bugtracker">https://github.com/OWNER/vela-player/issues</url>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="0.1.0" date="2026-12-29">
+      <description>
+        <p>Initial release with minimal libvlc 4.0 backend, GTK4/Libadwaita UI, and Flatpak packaging.</p>
+      </description>
+    </release>
+  </releases>
+</component>

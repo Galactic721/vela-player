@@ -1,0 +1,12 @@
+[package]
+name = "libvlc-sys"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Thin Rust FFI bindings for libvlc 4.0 (ABI 12)"
+
+[dependencies]
+libc.workspace = true
+
+[build-dependencies]
+pkg-config = "0.3"

@@ -1,0 +1,70 @@
+name: Flatpak Build & GitHub Pages Repo
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+jobs:
+  flatpak:
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-49
+      options: --privileged
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Generate offline Cargo sources
+        run: |
+          curl -sSL -o flatpak-cargo-generator.py \
+            https://raw.githubusercontent.com/flatpak/flatpak-builder-tools/master/cargo/flatpak-cargo-generator.py
+          python3 flatpak-cargo-generator.py Cargo.lock -o flatpak/cargo-sources.json
+          sed -i 's|# - cargo-sources.json|- cargo-sources.json|' flatpak/io.github.OWNER.Vela.yml
+
+      - name: Build Flatpak repo & bundle
+        uses: flatpak/flatpak-github-actions/flatpak-builder@v6
+        with:
+          bundle: vela-x86_64.flatpak
+          manifest-path: flatpak/io.github.OWNER.Vela.yml
+          cache-key: flatpak-builder-${{ github.sha }}
+
+      - name: Create .flatpakref for one-click install
+        run: |
+          mkdir -p gh-pages
+          cp -r repo/* gh-pages/ 2>/dev/null || true
+          cat > gh-pages/vela.flatpakref <<EOF
+          [Flatpak Ref]
+          Title=Vela Media Player
+          Name=io.github.OWNER.Vela
+          Branch=master
+          Url=https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/
+          IsRuntime=false
+          RuntimeRepo=https://flathub.org/repo/flathub.flatpakrepo
+          EOF
+
+      - name: Upload .flatpak bundle to GitHub Release (on tag push)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: vela-x86_64.flatpak
+
+      - name: Upload GitHub Pages Flatpak repository artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: gh-pages
+
+  deploy-pages:
+    needs: flatpak
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

@@ -1,0 +1,25 @@
+[package]
+name = "vela-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Minimal, modern GTK4/Libadwaita media player powered by stripped libvlc 4.0"
+
+[[bin]]
+name = "vela"
+path = "src/main.rs"
+
+[features]
+default = ["libvlc"]
+libvlc = ["player-core/libvlc"]
+mock = ["player-core/mock"]
+
+[dependencies]
+player-core.workspace = true
+glib.workspace = true
+gtk.workspace = true
+adw.workspace = true
+dirs.workspace = true
+libc.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

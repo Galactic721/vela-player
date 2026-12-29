@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rust-check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install GTK4 & Libadwaita development libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-4-dev libadwaita-1-dev libgl-dev libegl-dev libepoxy-dev pkg-config
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Type-check libvlc 4.0 FFI & core
+        env:
+          LIBVLC_NO_LINK: "1"
+        run: cargo check -p libvlc-sys -p player-core --features player-core/libvlc
+
+      - name: Run unit tests & build GTK4 UI (mock backend)
+        run: |
+          cargo test --no-default-features --features player-core/mock -p player-core
+          cargo check --no-default-features -p vela-app --features vela-app/mock
+          cargo clippy --no-default-features -p player-core --features player-core/mock -- -D warnings
+          cargo clippy --no-default-features -p vela-app --features vela-app/mock -- -D warnings

@@ -1,0 +1,1336 @@
+use crate::gl_video::VideoSurface;
+use crate::prefs::{apply_theme, show_preferences_dialog};
+use crate::shortcuts::show_shortcuts_window;
+use adw::prelude::*;
+use glib::clone;
+use gtk::gdk;
+use gtk::gio;
+use player_core::{
+    format_time_us, is_media_file, is_subtitle_file, AppState, AspectRatio, PlaybackState,
+    PlayerEngine, PlayerEvent, Playlist, PlaylistItem, TrackKind,
+};
+use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+const OSD_HIDE_DELAY: Duration = Duration::from_secs(3);
+const SPEEDS: &[f32] = &[0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0];
+
+pub struct VelaWindow {
+    pub window: adw::ApplicationWindow,
+    ctx: Rc<AppCtx>,
+}
+
+struct AppCtx {
+    app: adw::Application,
+    window: adw::ApplicationWindow,
+    toast_overlay: adw::ToastOverlay,
+    split_view: adw::OverlaySplitView,
+    root_stack: gtk::Stack,
+    title_label: gtk::Label,
+    header_revealer: gtk::Revealer,
+    osd_revealer: gtk::Revealer,
+    play_btn: gtk::Button,
+    seek_scale: gtk::Scale,
+    time_label: gtk::Label,
+    duration_label: gtk::Label,
+    speed_btn: gtk::MenuButton,
+    mute_btn: gtk::Button,
+    volume_scale: gtk::Scale,
+    queue_list: gtk::ListBox,
+    recents_list: gtk::ListBox,
+    tracks_box: gtk::Box,
+    video_surface: VideoSurface,
+    engine: RefCell<PlayerEngine>,
+    state: Rc<RefCell<AppState>>,
+    playlist: RefCell<Playlist>,
+    playback_state: Cell<PlaybackState>,
+    duration_us: Cell<i64>,
+    position_us: Cell<i64>,
+    seeking_guard: Cell<bool>,
+    inhibit_cookie: Cell<u32>,
+    last_activity: Cell<Instant>,
+    last_save: Cell<Instant>,
+}
+
+impl VelaWindow {
+    pub fn new(app: &adw::Application) -> Self {
+        let app_state = Rc::new(RefCell::new(AppState::load()));
+        apply_theme(app_state.borrow().preferences.theme);
+
+        let (tx, rx) = mpsc::channel::<PlayerEvent>();
+        let hw_decode = app_state.borrow().preferences.hardware_decoding;
+        let mut engine = PlayerEngine::new(hw_decode, tx).expect("failed to initialize engine");
+
+        let video_surface = VideoSurface::new();
+        #[cfg(feature = "libvlc")]
+        {
+            let gl_cbs = video_surface.build_gl_callbacks();
+            if !engine.attach_gl_callbacks(gl_cbs) {
+                tracing::warn!("libvlc declined OpenGL output callbacks");
+            }
+        }
+
+        let max_vol = app_state.borrow().preferences.max_volume_percent as f64;
+        let default_vol = app_state.borrow().preferences.default_volume_percent as i32;
+        engine.set_volume(default_vol);
+
+        let window = adw::ApplicationWindow::builder()
+            .application(app)
+            .title("Vela")
+            .default_width(1120)
+            .default_height(680)
+            .build();
+        window.add_css_class("vela-window");
+
+        // --- Home screen (distraction-free drop zone + recents) ---
+        let home_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .halign(gtk::Align::Center)
+            .valign(gtk::Align::Center)
+            .spacing(24)
+            .build();
+
+        let drop_card = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .halign(gtk::Align::Center)
+            .spacing(14)
+            .build();
+        drop_card.add_css_class("home-drop-card");
+
+        let hero_icon = gtk::Image::builder()
+            .icon_name("media-playback-start-symbolic")
+            .pixel_size(52)
+            .build();
+        let hero_title = gtk::Label::new(Some("Vela"));
+        hero_title.add_css_class("home-title");
+        let hero_sub = gtk::Label::new(Some("Drop a video or subtitle file here to start watching"));
+        hero_sub.add_css_class("home-subtitle");
+
+        let cta_row = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .halign(gtk::Align::Center)
+            .spacing(12)
+            .margin_top(6)
+            .build();
+        let open_cta = gtk::Button::with_label("Open File");
+        open_cta.add_css_class("accent-cta");
+        let url_cta = gtk::Button::with_label("Open URL");
+        url_cta.add_css_class("osd-pill-btn");
+        cta_row.append(&open_cta);
+        cta_row.append(&url_cta);
+
+        drop_card.append(&hero_icon);
+        drop_card.append(&hero_title);
+        drop_card.append(&hero_sub);
+        drop_card.append(&cta_row);
+        home_box.append(&drop_card);
+
+        let recents_list = gtk::ListBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .width_request(440)
+            .build();
+        recents_list.add_css_class("boxed-list");
+        home_box.append(&recents_list);
+
+        let home_stage = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .hexpand(true)
+            .vexpand(true)
+            .build();
+        home_stage.add_css_class("home-stage");
+        let home_scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vexpand(true)
+            .child(&home_box)
+            .build();
+        home_stage.append(&home_scroll);
+
+        // --- Video stage with floating header & floating bottom OSD pill ---
+        let video_overlay = gtk::Overlay::new();
+        video_overlay.set_child(Some(video_surface.widget()));
+
+        // Top floating header
+        let header_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(8)
+            .build();
+        header_box.add_css_class("floating-header");
+
+        let title_label = gtk::Label::builder()
+            .label("Vela")
+            .halign(gtk::Align::Start)
+            .hexpand(true)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .build();
+        title_label.add_css_class("window-title-pill");
+
+        let open_hdr_btn = icon_btn("document-open-symbolic", "Open file (Ctrl+O)");
+        let queue_hdr_btn = icon_btn("view-list-symbolic", "Toggle queue (Ctrl+P)");
+        let menu_btn = gtk::MenuButton::builder()
+            .icon_name("open-menu-symbolic")
+            .tooltip_text("Menu")
+            .build();
+        menu_btn.add_css_class("floating-icon-btn");
+        menu_btn.set_menu_model(Some(&build_primary_menu()));
+
+        let window_controls = gtk::WindowControls::new(gtk::PackType::End);
+        header_box.append(&title_label);
+        header_box.append(&open_hdr_btn);
+        header_box.append(&queue_hdr_btn);
+        header_box.append(&menu_btn);
+        header_box.append(&window_controls);
+
+        let header_revealer = gtk::Revealer::builder()
+            .transition_type(gtk::RevealerTransitionType::Crossfade)
+            .transition_duration(220)
+            .reveal_child(true)
+            .valign(gtk::Align::Start)
+            .child(&header_box)
+            .build();
+        video_overlay.add_overlay(&header_revealer);
+
+        // Bottom floating pill OSD
+        let osd_pill = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(6)
+            .halign(gtk::Align::Center)
+            .build();
+        osd_pill.add_css_class("floating-osd");
+
+        // Seek row
+        let seek_row = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(10)
+            .build();
+        let time_label = gtk::Label::new(Some("0:00"));
+        time_label.add_css_class("osd-time");
+        time_label.set_xalign(1.0);
+
+        let seek_adj = gtk::Adjustment::new(0.0, 0.0, 1.0, 0.001, 0.05, 0.0);
+        let seek_scale = gtk::Scale::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .adjustment(&seek_adj)
+            .draw_value(false)
+            .hexpand(true)
+            .width_request(320)
+            .build();
+        seek_scale.add_css_class("osd-seek");
+
+        let duration_label = gtk::Label::new(Some("0:00"));
+        duration_label.add_css_class("osd-time");
+        duration_label.set_xalign(0.0);
+
+        seek_row.append(&time_label);
+        seek_row.append(&seek_scale);
+        seek_row.append(&duration_label);
+
+        // Controls row
+        let ctrl_row = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(6)
+            .build();
+
+        let prev_btn = osd_btn("media-skip-backward-symbolic", "Previous (P)");
+        let back_btn = osd_btn("media-seek-backward-symbolic", "Seek back");
+        let play_btn = gtk::Button::builder()
+            .icon_name("media-playback-start-symbolic")
+            .tooltip_text("Play / Pause (Space)")
+            .build();
+        play_btn.add_css_class("osd-play-btn");
+        let fwd_btn = osd_btn("media-seek-forward-symbolic", "Seek forward");
+        let next_btn = osd_btn("media-skip-forward-symbolic", "Next (N)");
+
+        // Volume popover
+        let mute_btn = osd_btn("audio-volume-high-symbolic", "Mute (M)");
+        let volume_scale = gtk::Scale::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .adjustment(&gtk::Adjustment::new(
+                default_vol as f64,
+                0.0,
+                max_vol,
+                5.0,
+                10.0,
+                0.0,
+            ))
+            .draw_value(false)
+            .width_request(92)
+            .build();
+        volume_scale.add_css_class("osd-seek");
+
+        // Spacer
+        let spacer = gtk::Box::builder().hexpand(true).build();
+
+        // Tracks & subtitles popover
+        let tracks_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(4)
+            .margin_top(6)
+            .margin_bottom(6)
+            .margin_start(8)
+            .margin_end(8)
+            .width_request(240)
+            .build();
+        let tracks_popover = gtk::Popover::builder().child(&tracks_box).build();
+        let tracks_btn = gtk::MenuButton::builder()
+            .icon_name("media-view-subtitles-symbolic")
+            .popover(&tracks_popover)
+            .tooltip_text("Audio & Subtitles")
+            .build();
+        tracks_btn.add_css_class("osd-btn");
+
+        // Speed selector popover
+        let speed_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(2)
+            .margin_top(4)
+            .margin_bottom(4)
+            .margin_start(4)
+            .margin_end(4)
+            .build();
+        let speed_popover = gtk::Popover::builder().child(&speed_box).build();
+        let speed_btn = gtk::MenuButton::builder()
+            .label("1×")
+            .popover(&speed_popover)
+            .tooltip_text("Playback speed ([ / ])")
+            .build();
+        speed_btn.add_css_class("osd-pill-btn");
+
+        let shot_btn = osd_btn("camera-photo-symbolic", "Screenshot (Shift+S)");
+        let fullscreen_btn = osd_btn("view-fullscreen-symbolic", "Fullscreen (F)");
+
+        ctrl_row.append(&mute_btn);
+        ctrl_row.append(&volume_scale);
+        ctrl_row.append(&spacer);
+        ctrl_row.append(&prev_btn);
+        ctrl_row.append(&back_btn);
+        ctrl_row.append(&play_btn);
+        ctrl_row.append(&fwd_btn);
+        ctrl_row.append(&next_btn);
+        let right_spacer = gtk::Box::builder().hexpand(true).build();
+        ctrl_row.append(&right_spacer);
+        ctrl_row.append(&speed_btn);
+        ctrl_row.append(&tracks_btn);
+        ctrl_row.append(&shot_btn);
+        ctrl_row.append(&fullscreen_btn);
+
+        osd_pill.append(&seek_row);
+        osd_pill.append(&ctrl_row);
+
+        let osd_wrap = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .halign(gtk::Align::Fill)
+            .valign(gtk::Align::End)
+            .build();
+        osd_wrap.add_css_class("floating-osd-wrap");
+        osd_wrap.append(&osd_pill);
+
+        let osd_revealer = gtk::Revealer::builder()
+            .transition_type(gtk::RevealerTransitionType::Crossfade)
+            .transition_duration(220)
+            .reveal_child(true)
+            .valign(gtk::Align::End)
+            .child(&osd_wrap)
+            .build();
+        video_overlay.add_overlay(&osd_revealer);
+
+        // --- Stack: home vs video ---
+        let root_stack = gtk::Stack::builder()
+            .transition_type(gtk::StackTransitionType::Crossfade)
+            .transition_duration(220)
+            .build();
+        root_stack.add_named(&home_stage, Some("home"));
+        root_stack.add_named(&video_overlay, Some("player"));
+        root_stack.set_visible_child_name("home");
+
+        // --- Collapsible Queue Sidebar ---
+        let sidebar = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .width_request(290)
+            .build();
+        sidebar.add_css_class("queue-sidebar");
+
+        let side_hdr = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .margin_top(14)
+            .margin_bottom(10)
+            .margin_start(14)
+            .margin_end(10)
+            .build();
+        let side_title = gtk::Label::builder()
+            .label("Queue")
+            .halign(gtk::Align::Start)
+            .hexpand(true)
+            .build();
+        side_title.add_css_class("title-4");
+        let clear_queue_btn = gtk::Button::builder()
+            .icon_name("user-trash-symbolic")
+            .tooltip_text("Clear queue")
+            .css_classes(["flat"])
+            .build();
+        let close_side_btn = gtk::Button::builder()
+            .icon_name("window-close-symbolic")
+            .tooltip_text("Close queue")
+            .css_classes(["flat"])
+            .build();
+        side_hdr.append(&side_title);
+        side_hdr.append(&clear_queue_btn);
+        side_hdr.append(&close_side_btn);
+
+        let queue_list = gtk::ListBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .margin_start(8)
+            .margin_end(8)
+            .margin_bottom(12)
+            .build();
+        let queue_scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vexpand(true)
+            .child(&queue_list)
+            .build();
+        sidebar.append(&side_hdr);
+        sidebar.append(&queue_scroll);
+
+        let split_view = adw::OverlaySplitView::builder()
+            .sidebar_position(gtk::PackType::End)
+            .show_sidebar(false)
+            .collapsed(true)
+            .content(&root_stack)
+            .sidebar(&sidebar)
+            .build();
+
+        let toast_overlay = adw::ToastOverlay::new();
+        toast_overlay.set_child(Some(&split_view));
+        window.set_content(Some(&toast_overlay));
+
+        let ctx = Rc::new(AppCtx {
+            app: app.clone(),
+            window: window.clone(),
+            toast_overlay,
+            split_view,
+            root_stack,
+            title_label,
+            header_revealer,
+            osd_revealer,
+            play_btn: play_btn.clone(),
+            seek_scale: seek_scale.clone(),
+            time_label,
+            duration_label,
+            speed_btn,
+            mute_btn: mute_btn.clone(),
+            volume_scale: volume_scale.clone(),
+            queue_list,
+            recents_list,
+            tracks_box,
+            video_surface: video_surface.clone(),
+            engine: RefCell::new(engine),
+            state: app_state,
+            playlist: RefCell::new(Playlist::new()),
+            playback_state: Cell::new(PlaybackState::Idle),
+            duration_us: Cell::new(0),
+            position_us: Cell::new(0),
+            seeking_guard: Cell::new(false),
+            inhibit_cookie: Cell::new(0),
+            last_activity: Cell::new(Instant::now()),
+            last_save: Cell::new(Instant::now()),
+        });
+
+        // Populate speed popover
+        for &spd in SPEEDS {
+            let lbl = if (spd - 1.0).abs() < 0.01 {
+                "1× (Normal)".to_string()
+            } else {
+                format!("{spd}×")
+            };
+            let b = gtk::Button::builder()
+                .label(&lbl)
+                .css_classes(["flat"])
+                .halign(gtk::Align::Fill)
+                .build();
+            let c = ctx.clone();
+            let pop = speed_popover.clone();
+            b.connect_clicked(move |_| {
+                c.engine.borrow().set_rate(spd);
+                c.speed_btn.set_label(&format!("{spd}×"));
+                pop.popdown();
+            });
+            speed_box.append(&b);
+        }
+
+        // Wire controls
+        open_cta.connect_clicked(clone!(#[strong] ctx, move |_| ctx.open_file_dialog()));
+        open_hdr_btn.connect_clicked(clone!(#[strong] ctx, move |_| ctx.open_file_dialog()));
+        url_cta.connect_clicked(clone!(#[strong] ctx, move |_| ctx.open_url_dialog()));
+        queue_hdr_btn.connect_clicked(clone!(#[strong] ctx, move |_| {
+            let open = ctx.split_view.shows_sidebar();
+            ctx.split_view.set_show_sidebar(!open);
+        }));
+        close_side_btn.connect_clicked(clone!(#[strong] ctx, move |_| {
+            ctx.split_view.set_show_sidebar(false);
+        }));
+        clear_queue_btn.connect_clicked(clone!(#[strong] ctx, move |_| {
+            ctx.playlist.borrow_mut().clear();
+            ctx.rebuild_queue();
+        }));
+        play_btn.connect_clicked(clone!(#[strong] ctx, move |_| ctx.toggle_pause()));
+        prev_btn.connect_clicked(clone!(#[strong] ctx, move |_| { ctx.play_previous(); }));
+        next_btn.connect_clicked(clone!(#[strong] ctx, move |_| { ctx.play_next(); }));
+        back_btn.connect_clicked(clone!(#[strong] ctx, move |_| ctx.seek_relative(-1)));
+        fwd_btn.connect_clicked(clone!(#[strong] ctx, move |_| ctx.seek_relative(1)));
+        mute_btn.connect_clicked(clone!(#[strong] ctx, move |_| ctx.toggle_mute()));
+        shot_btn.connect_clicked(clone!(#[strong] ctx, move |_| ctx.take_screenshot()));
+        fullscreen_btn.connect_clicked(clone!(#[strong] ctx, move |_| ctx.toggle_fullscreen()));
+
+        seek_scale.connect_change_value(clone!(#[strong] ctx, move |_, _, val| {
+            ctx.seeking_guard.set(true);
+            ctx.engine.borrow().set_position(val, true);
+            let dur = ctx.duration_us.get();
+            if dur > 0 {
+                let target = (dur as f64 * val.clamp(0.0, 1.0)) as i64;
+                ctx.time_label.set_label(&format_time_us(target));
+            }
+            ctx.seeking_guard.set(false);
+            ctx.bump_osd();
+            glib::Propagation::Proceed
+        }));
+
+        volume_scale.connect_value_changed(clone!(#[strong] ctx, move |scale| {
+            let vol = scale.value().round() as i32;
+            ctx.engine.borrow().set_volume(vol);
+            ctx.update_volume_icon(vol, false);
+        }));
+
+        tracks_popover.connect_show(clone!(#[strong] ctx, move |_| {
+            ctx.rebuild_tracks_popover();
+        }));
+
+        // Wire drag-and-drop (media files + subtitles)
+        let drop_target = gtk::DropTarget::new(gio::File::static_type(), gdk::DragAction::COPY);
+        drop_target.connect_drop(clone!(#[strong] ctx, move |_, value, _, _| {
+            if let Ok(file) = value.get::<gio::File>() {
+                if let Some(path) = file.path() {
+                    ctx.handle_dropped_path(&path);
+                    return true;
+                }
+            }
+            false
+        }));
+        window.add_controller(drop_target);
+
+        // Mouse motion auto-show OSD + double-click fullscreen
+        let motion = gtk::EventControllerMotion::new();
+        motion.connect_motion(clone!(#[strong] ctx, move |_, _, _| ctx.bump_osd()));
+        video_overlay.add_controller(motion);
+
+        let dbl_click = gtk::GestureClick::new();
+        dbl_click.connect_pressed(clone!(#[strong] ctx, move |_, n_press, _, _| {
+            ctx.bump_osd();
+            if n_press == 2 {
+                ctx.toggle_fullscreen();
+            }
+        }));
+        video_surface.widget().add_controller(dbl_click);
+
+        // Keyboard shortcuts
+        let key_ctrl = gtk::EventControllerKey::new();
+        key_ctrl.connect_key_pressed(clone!(#[strong] ctx, move |_, key, _, mods| {
+            ctx.handle_key(key, mods)
+        }));
+        window.add_controller(key_ctrl);
+
+        // Actions for menu items
+        register_actions(&window, ctx.clone());
+
+        // Populate recents on launch
+        ctx.rebuild_recents();
+
+        // Poll libvlc event queue + OSD auto-hide timer (60ms tick, zero mutex overhead)
+        glib::timeout_add_local(
+            Duration::from_millis(60),
+            clone!(#[strong] ctx, move || {
+                while let Ok(ev) = rx.try_recv() {
+                    ctx.handle_event(ev);
+                }
+                ctx.tick_osd_autohide();
+                glib::ControlFlow::Continue
+            }),
+        );
+
+        // Save resume timestamp on close
+        window.connect_close_request(clone!(#[strong] ctx, move |_| {
+            ctx.persist_current_position();
+            ctx.set_inhibit(false);
+            glib::Propagation::Proceed
+        }));
+
+        Self { window, ctx }
+    }
+
+    pub fn open_path(&self, path: &Path) {
+        self.ctx.open_local_file(path);
+    }
+
+    pub fn open_url(&self, url: &str) {
+        self.ctx.open_stream_url(url);
+    }
+}
+
+impl AppCtx {
+    fn handle_event(self: &Rc<Self>, ev: PlayerEvent) {
+        match ev {
+            PlayerEvent::StateChanged(st) => {
+                self.playback_state.set(st);
+                let playing = st == PlaybackState::Playing;
+                self.play_btn.set_icon_name(if playing {
+                    "media-playback-pause-symbolic"
+                } else {
+                    "media-playback-start-symbolic"
+                });
+                self.set_inhibit(playing);
+                if !playing {
+                    self.osd_revealer.set_reveal_child(true);
+                    self.header_revealer.set_reveal_child(true);
+                }
+            }
+            PlayerEvent::LengthChanged(len) => {
+                self.duration_us.set(len.max(0));
+                self.duration_label.set_label(&format_time_us(len));
+            }
+            PlayerEvent::PositionChanged { time_us, position } => {
+                self.position_us.set(time_us);
+                if !self.seeking_guard.get() {
+                    self.time_label.set_label(&format_time_us(time_us));
+                    self.seek_scale.set_value(position.clamp(0.0, 1.0));
+                }
+                if self.last_save.get().elapsed() > Duration::from_secs(5) {
+                    self.persist_current_position();
+                }
+            }
+            PlayerEvent::RateChanged(r) => {
+                self.speed_btn.set_label(&format!("{r}×"));
+            }
+            PlayerEvent::VolumeChanged(v) => {
+                let pct = (v * 100.0).round() as i32;
+                self.update_volume_icon(pct, self.engine.borrow().is_muted());
+            }
+            PlayerEvent::MuteChanged(muted) => {
+                self.update_volume_icon(self.engine.borrow().volume(), muted);
+            }
+            PlayerEvent::EndOfStream => {
+                self.persist_current_position();
+                if !self.play_next() {
+                    self.playback_state.set(PlaybackState::Ended);
+                    self.play_btn.set_icon_name("media-playback-start-symbolic");
+                    self.set_inhibit(false);
+                }
+            }
+            PlayerEvent::ErrorOccurred => {
+                self.show_toast("Playback error — unable to play media");
+            }
+            PlayerEvent::ScreenshotTaken(path) => {
+                self.show_toast(&format!("Saved screenshot: {path}"));
+            }
+            PlayerEvent::TracksChanged | PlayerEvent::BufferingChanged(_) => {}
+        }
+    }
+
+    fn open_local_file(self: &Rc<Self>, path: &Path) {
+        if is_subtitle_file(path) {
+            if let Err(err) = self.engine.borrow().add_subtitle_file(&path.to_string_lossy()) {
+                self.show_toast(&format!("Subtitle error: {err}"));
+            } else {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("subtitle");
+                self.show_toast(&format!("Loaded subtitle: {name}"));
+            }
+            return;
+        }
+
+        let item = {
+            let mut pl = self.playlist.borrow_mut();
+            if self.state.borrow().preferences.auto_load_siblings {
+                pl.replace_with_siblings(path).cloned()
+            } else {
+                let idx = pl.push(PlaylistItem::from_path(path));
+                pl.set_current(idx).cloned()
+            }
+        };
+        if let Some(item) = item {
+            self.start_item(&item);
+            self.rebuild_queue();
+        }
+    }
+
+    fn open_stream_url(self: &Rc<Self>, url: &str) {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let item = {
+            let mut pl = self.playlist.borrow_mut();
+            let idx = pl.push(PlaylistItem::from_url(trimmed));
+            pl.set_current(idx).cloned()
+        };
+        if let Some(item) = item {
+            self.start_item(&item);
+            self.rebuild_queue();
+        }
+    }
+
+    fn start_item(self: &Rc<Self>, item: &PlaylistItem) {
+        self.title_label.set_label(&item.title);
+        self.window.set_title(Some(&format!("{} — Vela", item.title)));
+        self.root_stack.set_visible_child_name("player");
+        self.bump_osd();
+
+        if let Err(err) = self
+            .engine
+            .borrow()
+            .open_and_play(&item.location, item.is_local)
+        {
+            self.show_toast(&format!("Failed to open: {err}"));
+            return;
+        }
+
+        if let Some(resume_us) = self.state.borrow().resume_position_for(&item.location) {
+            self.engine.borrow().seek_time_us(resume_us, false);
+            let toast = adw::Toast::builder()
+                .title(format!("Resumed at {}", format_time_us(resume_us)))
+                .button_label("Start Over")
+                .timeout(5)
+                .build();
+            let this = self.clone();
+            toast.connect_button_clicked(move |_| {
+                this.engine.borrow().seek_time_us(0, false);
+            });
+            self.toast_overlay.add_toast(toast);
+        }
+
+        self.state
+            .borrow_mut()
+            .record_playback(&item.location, &item.title, 0, self.duration_us.get());
+        self.state.borrow().save();
+        self.rebuild_recents();
+    }
+
+    fn handle_dropped_path(self: &Rc<Self>, path: &Path) {
+        if is_subtitle_file(path) || is_media_file(path) {
+            self.open_local_file(path);
+        } else {
+            self.show_toast("Unsupported file type");
+        }
+    }
+
+    fn toggle_pause(self: &Rc<Self>) {
+        if self.root_stack.visible_child_name().as_deref() != Some("player") {
+            self.open_file_dialog();
+            return;
+        }
+        self.engine.borrow().toggle_pause();
+        self.bump_osd();
+    }
+
+    fn play_next(self: &Rc<Self>) -> bool {
+        let next = self.playlist.borrow_mut().next().cloned();
+        if let Some(item) = next {
+            self.start_item(&item);
+            self.rebuild_queue();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn play_previous(self: &Rc<Self>) -> bool {
+        let prev = self.playlist.borrow_mut().previous().cloned();
+        if let Some(item) = prev {
+            self.start_item(&item);
+            self.rebuild_queue();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn seek_relative(&self, dir: i64) {
+        let step_s = self.state.borrow().preferences.seek_step_seconds as i64;
+        self.engine
+            .borrow()
+            .jump_time_us(dir * step_s * 1_000_000);
+        self.bump_osd();
+    }
+
+    fn toggle_mute(&self) {
+        let cur = self.engine.borrow().is_muted();
+        self.engine.borrow().set_mute(!cur);
+        self.update_volume_icon(self.engine.borrow().volume(), !cur);
+        self.bump_osd();
+    }
+
+    fn update_volume_icon(&self, pct: i32, muted: bool) {
+        let icon = if muted || pct == 0 {
+            "audio-volume-muted-symbolic"
+        } else if pct < 35 {
+            "audio-volume-low-symbolic"
+        } else if pct < 75 {
+            "audio-volume-medium-symbolic"
+        } else {
+            "audio-volume-high-symbolic"
+        };
+        self.mute_btn.set_icon_name(icon);
+    }
+
+    fn toggle_fullscreen(&self) {
+        if self.window.is_fullscreen() {
+            self.window.unfullscreen();
+        } else {
+            self.window.fullscreen();
+        }
+        self.bump_osd();
+    }
+
+    fn take_screenshot(&self) {
+        let dir = dirs::picture_dir()
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let path = dir.join(format!("vela-shot-{ts}.png"));
+        if let Err(err) = self
+            .engine
+            .borrow()
+            .take_snapshot(&path.to_string_lossy())
+        {
+            self.show_toast(&format!("Screenshot failed: {err}"));
+        }
+    }
+
+    fn open_file_dialog(self: &Rc<Self>) {
+        let filter = gtk::FileFilter::new();
+        filter.set_name(Some("Video & Audio"));
+        for ext in player_core::playlist::MEDIA_EXTENSIONS {
+            filter.add_pattern(&format!("*.{ext}"));
+            filter.add_pattern(&format!("*.{}", ext.to_ascii_uppercase()));
+        }
+        let filters = gio::ListStore::new::<gtk::FileFilter>();
+        filters.append(&filter);
+
+        let dialog = gtk::FileDialog::builder()
+            .title("Open Media")
+            .filters(&filters)
+            .build();
+        let this = self.clone();
+        dialog.open(Some(&self.window), gio::Cancellable::NONE, move |res| {
+            if let Ok(file) = res {
+                if let Some(path) = file.path() {
+                    this.open_local_file(&path);
+                }
+            }
+        });
+    }
+
+    fn open_subtitle_dialog(self: &Rc<Self>) {
+        let filter = gtk::FileFilter::new();
+        filter.set_name(Some("Subtitles"));
+        for ext in player_core::playlist::SUBTITLE_EXTENSIONS {
+            filter.add_pattern(&format!("*.{ext}"));
+        }
+        let filters = gio::ListStore::new::<gtk::FileFilter>();
+        filters.append(&filter);
+
+        let dialog = gtk::FileDialog::builder()
+            .title("Add Subtitle File")
+            .filters(&filters)
+            .build();
+        let this = self.clone();
+        dialog.open(Some(&self.window), gio::Cancellable::NONE, move |res| {
+            if let Ok(file) = res {
+                if let Some(path) = file.path() {
+                    this.open_local_file(&path);
+                }
+            }
+        });
+    }
+
+    fn open_url_dialog(self: &Rc<Self>) {
+        let entry = gtk::Entry::builder()
+            .placeholder_text("https://example.com/stream.m3u8")
+            .activates_default(true)
+            .build();
+        let dialog = adw::AlertDialog::builder()
+            .heading("Open Stream URL")
+            .body("Paste an HTTP, HLS, DASH, or RTSP media link")
+            .extra_child(&entry)
+            .build();
+        dialog.add_response("cancel", "Cancel");
+        dialog.add_response("open", "Play");
+        dialog.set_response_appearance("open", adw::ResponseAppearance::Suggested);
+        dialog.set_default_response(Some("open"));
+
+        let this = self.clone();
+        dialog.choose(&self.window, gio::Cancellable::NONE, move |resp| {
+            if resp == "open" {
+                this.open_stream_url(&entry.text());
+            }
+        });
+    }
+
+    fn rebuild_tracks_popover(self: &Rc<Self>) {
+        while let Some(child) = self.tracks_box.first_child() {
+            self.tracks_box.remove(&child);
+        }
+
+        // Audio tracks
+        let a_hdr = gtk::Label::builder()
+            .label("AUDIO")
+            .xalign(0.0)
+            .css_classes(["popover-section-label"])
+            .build();
+        self.tracks_box.append(&a_hdr);
+
+        let audio_tracks = self.engine.borrow().tracks(TrackKind::Audio);
+        if audio_tracks.is_empty() {
+            self.tracks_box.append(&muted_label("No audio tracks"));
+        } else {
+            for t in audio_tracks {
+                let lbl = if t.selected {
+                    format!("● {}", t.display_label())
+                } else {
+                    format!("  {}", t.display_label())
+                };
+                let b = gtk::Button::builder()
+                    .label(&lbl)
+                    .css_classes(["flat"])
+                    .halign(gtk::Align::Fill)
+                    .build();
+                let tid = t.id.clone();
+                let this = self.clone();
+                b.connect_clicked(move |_| {
+                    this.engine.borrow().select_track(TrackKind::Audio, Some(&tid));
+                });
+                self.tracks_box.append(&b);
+            }
+        }
+
+        // Subtitle tracks
+        let s_hdr = gtk::Label::builder()
+            .label("SUBTITLES")
+            .xalign(0.0)
+            .css_classes(["popover-section-label"])
+            .build();
+        self.tracks_box.append(&s_hdr);
+
+        let off_btn = gtk::Button::builder()
+            .label("Off")
+            .css_classes(["flat"])
+            .halign(gtk::Align::Fill)
+            .build();
+        let this_off = self.clone();
+        off_btn.connect_clicked(move |_| {
+            this_off.engine.borrow().select_track(TrackKind::Subtitle, None);
+        });
+        self.tracks_box.append(&off_btn);
+
+        for t in self.engine.borrow().tracks(TrackKind::Subtitle) {
+            let lbl = if t.selected {
+                format!("● {}", t.display_label())
+            } else {
+                format!("  {}", t.display_label())
+            };
+            let b = gtk::Button::builder()
+                .label(&lbl)
+                .css_classes(["flat"])
+                .halign(gtk::Align::Fill)
+                .build();
+            let tid = t.id.clone();
+            let this = self.clone();
+            b.connect_clicked(move |_| {
+                this.engine
+                    .borrow()
+                    .select_track(TrackKind::Subtitle, Some(&tid));
+            });
+            self.tracks_box.append(&b);
+        }
+
+        let load_sub = gtk::Button::builder()
+            .label("Load Subtitle File…")
+            .css_classes(["flat"])
+            .margin_top(4)
+            .build();
+        let this_load = self.clone();
+        load_sub.connect_clicked(move |_| this_load.open_subtitle_dialog());
+        self.tracks_box.append(&load_sub);
+
+        // Aspect ratio quick toggle
+        let ar_hdr = gtk::Label::builder()
+            .label("ASPECT RATIO")
+            .xalign(0.0)
+            .css_classes(["popover-section-label"])
+            .build();
+        self.tracks_box.append(&ar_hdr);
+
+        let ar_row = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(4)
+            .build();
+        for &ar in AspectRatio::all() {
+            let b = gtk::Button::builder()
+                .label(ar.label())
+                .css_classes(["flat"])
+                .build();
+            let this = self.clone();
+            b.connect_clicked(move |_| {
+                this.engine.borrow().set_aspect_ratio(ar);
+            });
+            ar_row.append(&b);
+        }
+        self.tracks_box.append(&ar_row);
+    }
+
+    fn rebuild_queue(self: &Rc<Self>) {
+        while let Some(child) = self.queue_list.first_child() {
+            self.queue_list.remove(&child);
+        }
+        let pl = self.playlist.borrow();
+        let cur = pl.current_index();
+        for (idx, item) in pl.items().iter().enumerate() {
+            let row = gtk::Box::builder()
+                .orientation(gtk::Orientation::Horizontal)
+                .spacing(8)
+                .margin_top(6)
+                .margin_bottom(6)
+                .margin_start(8)
+                .margin_end(8)
+                .build();
+            if cur == Some(idx) {
+                row.add_css_class("queue-row-active");
+            }
+            let lbl = gtk::Label::builder()
+                .label(&item.title)
+                .ellipsize(gtk::pango::EllipsizeMode::End)
+                .xalign(0.0)
+                .hexpand(true)
+                .build();
+            let play_row_btn = gtk::Button::builder()
+                .icon_name(if cur == Some(idx) {
+                    "media-playback-start-symbolic"
+                } else {
+                    "go-next-symbolic"
+                })
+                .css_classes(["flat"])
+                .build();
+            let this = self.clone();
+            play_row_btn.connect_clicked(move |_| {
+                let picked = this.playlist.borrow_mut().set_current(idx).cloned();
+                if let Some(it) = picked {
+                    this.start_item(&it);
+                    this.rebuild_queue();
+                }
+            });
+            row.append(&lbl);
+            row.append(&play_row_btn);
+            self.queue_list.append(&row);
+        }
+    }
+
+    fn rebuild_recents(self: &Rc<Self>) {
+        while let Some(child) = self.recents_list.first_child() {
+            self.recents_list.remove(&child);
+        }
+        let recents = self.state.borrow().recents.clone();
+        self.recents_list.set_visible(!recents.is_empty());
+        for entry in recents.into_iter().take(6) {
+            let row = adw::ActionRow::builder()
+                .title(&entry.title)
+                .subtitle(if entry.last_position_us > 0 {
+                    format!("Resume at {}", format_time_us(entry.last_position_us))
+                } else {
+                    entry.location.clone()
+                })
+                .activatable(true)
+                .build();
+            row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
+            let this = self.clone();
+            row.connect_activated(move |_| {
+                let p = PathBuf::from(&entry.location);
+                if p.exists() {
+                    this.open_local_file(&p);
+                } else {
+                    this.open_stream_url(&entry.location);
+                }
+            });
+            self.recents_list.append(&row);
+        }
+    }
+
+    fn handle_key(self: &Rc<Self>, key: gdk::Key, mods: gdk::ModifierType) -> glib::Propagation {
+        let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
+        let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
+
+        if ctrl {
+            return match key {
+                gdk::Key::o | gdk::Key::O => {
+                    self.open_file_dialog();
+                    glib::Propagation::Stop
+                }
+                gdk::Key::l | gdk::Key::L => {
+                    self.open_url_dialog();
+                    glib::Propagation::Stop
+                }
+                gdk::Key::p | gdk::Key::P => {
+                    let open = self.split_view.shows_sidebar();
+                    self.split_view.set_show_sidebar(!open);
+                    glib::Propagation::Stop
+                }
+                gdk::Key::comma => {
+                    self.show_prefs();
+                    glib::Propagation::Stop
+                }
+                _ => glib::Propagation::Proceed,
+            };
+        }
+
+        match key {
+            gdk::Key::space => {
+                self.toggle_pause();
+                glib::Propagation::Stop
+            }
+            gdk::Key::Left | gdk::Key::j | gdk::Key::J => {
+                self.seek_relative(-1);
+                glib::Propagation::Stop
+            }
+            gdk::Key::Right | gdk::Key::l | gdk::Key::L => {
+                self.seek_relative(1);
+                glib::Propagation::Stop
+            }
+            gdk::Key::Up => {
+                let max = self.state.borrow().preferences.max_volume_percent as f64;
+                let v = (self.volume_scale.value() + 5.0).min(max);
+                self.volume_scale.set_value(v);
+                self.bump_osd();
+                glib::Propagation::Stop
+            }
+            gdk::Key::Down => {
+                let v = (self.volume_scale.value() - 5.0).max(0.0);
+                self.volume_scale.set_value(v);
+                self.bump_osd();
+                glib::Propagation::Stop
+            }
+            gdk::Key::m | gdk::Key::M => {
+                self.toggle_mute();
+                glib::Propagation::Stop
+            }
+            gdk::Key::f | gdk::Key::F => {
+                self.toggle_fullscreen();
+                glib::Propagation::Stop
+            }
+            gdk::Key::n | gdk::Key::N => {
+                self.play_next();
+                glib::Propagation::Stop
+            }
+            gdk::Key::p | gdk::Key::P => {
+                self.play_previous();
+                glib::Propagation::Stop
+            }
+            gdk::Key::bracketleft => {
+                let next = (self.engine.borrow().rate() - 0.25).max(0.25);
+                self.engine.borrow().set_rate(next);
+                self.speed_btn.set_label(&format!("{next}×"));
+                glib::Propagation::Stop
+            }
+            gdk::Key::bracketright => {
+                let next = (self.engine.borrow().rate() + 0.25).min(4.0);
+                self.engine.borrow().set_rate(next);
+                self.speed_btn.set_label(&format!("{next}×"));
+                glib::Propagation::Stop
+            }
+            gdk::Key::period => {
+                self.engine.borrow().next_frame();
+                glib::Propagation::Stop
+            }
+            gdk::Key::comma => {
+                self.engine.borrow().previous_frame();
+                glib::Propagation::Stop
+            }
+            gdk::Key::z | gdk::Key::Z => {
+                let d = self.engine.borrow().subtitle_delay_us() - 500_000;
+                self.engine.borrow().set_subtitle_delay_us(d);
+                self.show_toast(&format!("Subtitle delay: {:.1}s", d as f64 / 1_000_000.0));
+                glib::Propagation::Stop
+            }
+            gdk::Key::x | gdk::Key::X => {
+                let d = self.engine.borrow().subtitle_delay_us() + 500_000;
+                self.engine.borrow().set_subtitle_delay_us(d);
+                self.show_toast(&format!("Subtitle delay: {:.1}s", d as f64 / 1_000_000.0));
+                glib::Propagation::Stop
+            }
+            gdk::Key::S if shift => {
+                self.take_screenshot();
+                glib::Propagation::Stop
+            }
+            gdk::Key::question => {
+                show_shortcuts_window(&self.window);
+                glib::Propagation::Stop
+            }
+            gdk::Key::Escape => {
+                if self.window.is_fullscreen() {
+                    self.window.unfullscreen();
+                } else if self.split_view.shows_sidebar() {
+                    self.split_view.set_show_sidebar(false);
+                }
+                glib::Propagation::Stop
+            }
+            _ => glib::Propagation::Proceed,
+        }
+    }
+
+    fn bump_osd(&self) {
+        self.last_activity.set(Instant::now());
+        self.osd_revealer.set_reveal_child(true);
+        self.header_revealer.set_reveal_child(true);
+    }
+
+    fn tick_osd_autohide(&self) {
+        if self.playback_state.get() == PlaybackState::Playing
+            && self.last_activity.get().elapsed() > OSD_HIDE_DELAY
+            && !self.split_view.shows_sidebar()
+        {
+            self.osd_revealer.set_reveal_child(false);
+            self.header_revealer.set_reveal_child(false);
+        }
+    }
+
+    fn set_inhibit(&self, active: bool) {
+        let cur = self.inhibit_cookie.get();
+        if active && cur == 0 {
+            let cookie = self.app.inhibit(
+                Some(&self.window),
+                gtk::ApplicationInhibitFlags::IDLE,
+                Some("Video playback active"),
+            );
+            self.inhibit_cookie.set(cookie);
+        } else if !active && cur != 0 {
+            self.app.uninhibit(cur);
+            self.inhibit_cookie.set(0);
+        }
+    }
+
+    fn persist_current_position(&self) {
+        if let Some(item) = self.playlist.borrow().current_item() {
+            self.state.borrow_mut().record_playback(
+                &item.location,
+                &item.title,
+                self.position_us.get(),
+                self.duration_us.get(),
+            );
+            self.state.borrow().save();
+        }
+        self.last_save.set(Instant::now());
+    }
+
+    fn show_prefs(self: &Rc<Self>) {
+        let this = self.clone();
+        show_preferences_dialog(
+            &self.window,
+            self.state.clone(),
+            Rc::new(move || {
+                let max = this.state.borrow().preferences.max_volume_percent as f64;
+                this.volume_scale.adjustment().set_upper(max);
+            }),
+        );
+    }
+
+    fn show_toast(&self, msg: &str) {
+        let toast = adw::Toast::builder().title(msg).timeout(3).build();
+        self.toast_overlay.add_toast(toast);
+    }
+}
+
+fn register_actions(window: &adw::ApplicationWindow, ctx: Rc<AppCtx>) {
+    let open = gio::SimpleAction::new("open-file", None);
+    open.connect_activate(clone!(#[strong] ctx, move |_, _| ctx.open_file_dialog()));
+    window.add_action(&open);
+
+    let url = gio::SimpleAction::new("open-url", None);
+    url.connect_activate(clone!(#[strong] ctx, move |_, _| ctx.open_url_dialog()));
+    window.add_action(&url);
+
+    let sub = gio::SimpleAction::new("open-sub", None);
+    sub.connect_activate(clone!(#[strong] ctx, move |_, _| ctx.open_subtitle_dialog()));
+    window.add_action(&sub);
+
+    let prefs = gio::SimpleAction::new("preferences", None);
+    prefs.connect_activate(clone!(#[strong] ctx, move |_, _| ctx.show_prefs()));
+    window.add_action(&prefs);
+
+    let shortcuts = gio::SimpleAction::new("shortcuts", None);
+    shortcuts.connect_activate(clone!(#[strong] ctx, move |_, _| {
+        show_shortcuts_window(&ctx.window);
+    }));
+    window.add_action(&shortcuts);
+
+    let about = gio::SimpleAction::new("about", None);
+    about.connect_activate(clone!(#[strong] ctx, move |_, _| {
+        let dlg = adw::AboutDialog::builder()
+            .application_name("Vela")
+            .application_icon("io.github.OWNER.Vela")
+            .developer_name("Vela Contributors")
+            .version(env!("CARGO_PKG_VERSION"))
+            .comments(format!(
+                "Minimal, modern media player built in Rust & GTK4.\nEngine: libvlc {}",
+                PlayerEngine::version()
+            ))
+            .license_type(gtk::License::Gpl30)
+            .build();
+        dlg.present(Some(&ctx.window));
+    }));
+    window.add_action(&about);
+}
+
+fn build_primary_menu() -> gio::Menu {
+    let menu = gio::Menu::new();
+    let files = gio::Menu::new();
+    files.append(Some("Open File…"), Some("win.open-file"));
+    files.append(Some("Open URL…"), Some("win.open-url"));
+    files.append(Some("Load Subtitle…"), Some("win.open-sub"));
+    menu.append_section(None, &files);
+
+    let app_sec = gio::Menu::new();
+    app_sec.append(Some("Preferences"), Some("win.preferences"));
+    app_sec.append(Some("Keyboard Shortcuts"), Some("win.shortcuts"));
+    app_sec.append(Some("About Vela"), Some("win.about"));
+    menu.append_section(None, &app_sec);
+    menu
+}
+
+fn icon_btn(icon: &str, tooltip: &str) -> gtk::Button {
+    let btn = gtk::Button::builder()
+        .icon_name(icon)
+        .tooltip_text(tooltip)
+        .build();
+    btn.add_css_class("floating-icon-btn");
+    btn
+}
+
+fn osd_btn(icon: &str, tooltip: &str) -> gtk::Button {
+    let btn = gtk::Button::builder()
+        .icon_name(icon)
+        .tooltip_text(tooltip)
+        .build();
+    btn.add_css_class("osd-btn");
+    btn
+}
+
+fn muted_label(text: &str) -> gtk::Label {
+    gtk::Label::builder()
+        .label(text)
+        .xalign(0.0)
+        .css_classes(["dim-label"])
+        .build()
+}

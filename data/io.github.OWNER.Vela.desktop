@@ -1,0 +1,12 @@
+[Desktop Entry]
+Name=Vela
+GenericName=Media Player
+Comment=Minimal, modern media player powered by stripped libvlc 4.0
+Exec=vela %U
+Icon=io.github.OWNER.Vela
+Terminal=false
+Type=Application
+Categories=AudioVideo;Video;Player;GTK;
+MimeType=video/mp4;video/x-matroska;video/webm;video/x-msvideo;video/quicktime;video/mpeg;video/ogg;video/mp2t;audio/mpeg;audio/flac;audio/ogg;audio/opus;audio/mp4;audio/wav;x-scheme-handler/http;x-scheme-handler/https;x-scheme-handler/rtsp;
+StartupNotify=true
+Keywords=video;movie;media;player;mp4;mkv;webm;

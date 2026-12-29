@@ -1,0 +1,20 @@
+[package]
+name = "player-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Safe Rust playback core, playlist, state persistence, and OpenGL bridge for Vela"
+
+[features]
+default = ["libvlc"]
+libvlc = ["dep:libvlc-sys"]
+mock = []
+
+[dependencies]
+libvlc-sys = { workspace = true, optional = true }
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+dirs.workspace = true
+url.workspace = true

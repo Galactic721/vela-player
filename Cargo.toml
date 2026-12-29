@@ -1,0 +1,33 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/libvlc-sys",
+    "crates/player-core",
+    "crates/vela-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+glib = "0.20"
+gtk = { package = "gtk4", version = "0.9", features = ["v4_14"] }
+adw = { package = "libadwaita", version = "0.7", features = ["v1_5"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+libc = "0.2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+dirs = "6"
+url = "2"
+libvlc-sys = { path = "crates/libvlc-sys" }
+player-core = { path = "crates/player-core", default-features = false }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+opt-level = 3

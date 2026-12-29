@@ -1,0 +1,62 @@
+id: io.github.OWNER.Vela
+runtime: org.gnome.Platform
+runtime-version: '49'
+sdk: org.gnome.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: vela
+
+finish-args:
+  # Display & hardware acceleration
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  # Audio (PipeWire / PulseAudio)
+  - --socket=pulseaudio
+  # Network stream URLs (HTTP/HTTPS/HLS/DASH)
+  - --share=network
+  # Sandbox-friendly media picking uses XDG Desktop Portals (no broad host access)
+  - --filesystem=xdg-pictures:create
+  # Desktop media keys (MPRIS2)
+  - --own-name=org.mpris.MediaPlayer2.vela
+
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  env:
+    CARGO_HOME: /run/build/vela/cargo
+    RUST_BACKTRACE: '1'
+
+modules:
+  # 1. Stripped libvlc 4.0 built from your forked videolan/vlc repo
+  - name: libvlc-minimal
+    buildsystem: meson
+    config-opts:
+      - --native-file=scripts/meson-minimal.ini
+      - --libdir=lib
+    sources:
+      - type: git
+        url: https://github.com/OWNER/vlc.git
+        branch: vela-minimal
+    cleanup:
+      - /share/doc
+      - /share/man
+      - /lib/pkgconfig
+      - /include
+
+  # 2. Vela Rust GTK4/Libadwaita frontend
+  - name: vela
+    buildsystem: simple
+    build-commands:
+      - cargo --offline fetch --manifest-path Cargo.toml --verbose || true
+      - cargo build --release --frozen -p vela-app --features libvlc
+      - install -Dm755 target/release/vela /app/bin/vela
+      - install -Dm644 data/io.github.OWNER.Vela.desktop /app/share/applications/io.github.OWNER.Vela.desktop
+      - install -Dm644 data/io.github.OWNER.Vela.metainfo.xml /app/share/metainfo/io.github.OWNER.Vela.metainfo.xml
+      - install -Dm644 data/icons/hicolor/scalable/apps/io.github.OWNER.Vela.svg /app/share/icons/hicolor/scalable/apps/io.github.OWNER.Vela.svg
+    sources:
+      - type: dir
+        path: ..
+      # Generated before offline/CI Flatpak builds via flatpak-cargo-generator:
+      #   python3 flatpak-cargo-generator.py Cargo.lock -o flatpak/cargo-sources.json
+      # - cargo-sources.json
