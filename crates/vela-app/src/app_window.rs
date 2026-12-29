@@ -1614,7 +1614,7 @@ impl AppCtx {
 
         let step_ms = step_us / 1_000;
         let minus_btn = gtk::Button::builder()
-            .label(&format!("−{step_ms}"))
+            .label(format!("−{step_ms}"))
             .tooltip_text(if is_audio {
                 "Play audio earlier (G)"
             } else {
@@ -1624,7 +1624,7 @@ impl AppCtx {
         minus_btn.add_css_class("sync-btn");
 
         let readout_btn = gtk::Button::builder()
-            .label(&format_delay_us(cur))
+            .label(format_delay_us(cur))
             .hexpand(true)
             .tooltip_text("Click to reset to 0 ms")
             .build();
@@ -1634,7 +1634,7 @@ impl AppCtx {
         }
 
         let plus_btn = gtk::Button::builder()
-            .label(&format!("+{step_ms}"))
+            .label(format!("+{step_ms}"))
             .tooltip_text(if is_audio {
                 "Play audio later (H)"
             } else {
