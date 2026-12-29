@@ -417,6 +417,16 @@ mod imp {
             unsafe { libvlc_audio_get_mute(self.player) > 0 }
         }
 
+        pub fn set_audio_delay_us(&self, delay_us: i64) {
+            unsafe {
+                let _ = libvlc_audio_set_delay(self.player, delay_us);
+            }
+        }
+
+        pub fn audio_delay_us(&self) -> i64 {
+            unsafe { libvlc_audio_get_delay(self.player) }
+        }
+
         pub fn next_frame(&self) {
             unsafe { libvlc_media_player_next_frame(self.player) };
         }
@@ -607,6 +617,7 @@ mod imp {
         rate: Cell<f32>,
         volume: Cell<i32>,
         muted: Cell<bool>,
+        audio_delay_us: Cell<i64>,
         spu_delay_us: Cell<i64>,
     }
 
@@ -620,6 +631,7 @@ mod imp {
                 rate: Cell::new(1.0),
                 volume: Cell::new(100),
                 muted: Cell::new(false),
+                audio_delay_us: Cell::new(0),
                 spu_delay_us: Cell::new(0),
             })
         }
@@ -729,6 +741,14 @@ mod imp {
 
         pub fn is_muted(&self) -> bool {
             self.muted.get()
+        }
+
+        pub fn set_audio_delay_us(&self, delay_us: i64) {
+            self.audio_delay_us.set(delay_us);
+        }
+
+        pub fn audio_delay_us(&self) -> i64 {
+            self.audio_delay_us.get()
         }
 
         pub fn next_frame(&self) {

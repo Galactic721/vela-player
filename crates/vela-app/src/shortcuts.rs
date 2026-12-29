@@ -26,7 +26,8 @@ pub fn show_shortcuts_window(parent: &impl IsA<gtk::Window>) {
     add(&av, "<Shift>l", "Cycle loop mode (Off / One / Queue)");
     add(&av, "s", "Cycle subtitle track");
     add(&av, "a", "Cycle audio track");
-    add(&av, "z x", "Subtitle delay −0.5s / +0.5s");
+    add(&av, "g h", "Audio delay −50ms / +50ms");
+    add(&av, "z x", "Subtitle delay −100ms / +100ms");
     add(&av, "<Shift>s", "Take screenshot");
     section.append(&av);
 

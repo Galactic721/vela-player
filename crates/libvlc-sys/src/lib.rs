@@ -554,4 +554,9 @@ extern "C" {
     pub fn libvlc_audio_set_volume(p_mi: *mut libvlc_media_player_t, i_volume: c_int) -> c_int;
     pub fn libvlc_audio_get_mute(p_mi: *mut libvlc_media_player_t) -> c_int;
     pub fn libvlc_audio_set_mute(p_mi: *mut libvlc_media_player_t, status: c_int);
+    pub fn libvlc_audio_get_delay(p_mi: *mut libvlc_media_player_t) -> libvlc_time_t;
+    pub fn libvlc_audio_set_delay(
+        p_mi: *mut libvlc_media_player_t,
+        i_delay: libvlc_time_t,
+    ) -> c_int;
 }

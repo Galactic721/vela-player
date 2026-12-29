@@ -942,6 +942,11 @@ impl AppCtx {
             return;
         }
 
+        // Reset per-file sync offsets cleanly when starting a new video.
+        self.engine.borrow().set_audio_delay_us(0);
+        self.engine.borrow().set_subtitle_delay_us(0);
+        self.tracks_btn.remove_css_class("osd-btn-active");
+
         if let Some(resume_us) = self.state.borrow().resume_position_for(&item.location) {
             // Fast keyframe seek on resume prevents HEVC VA-API decode stalls at startup.
             self.engine.borrow().seek_time_us(resume_us, true);
@@ -1264,6 +1269,15 @@ impl AppCtx {
             }
         }
 
+        // Audio sync delay control (±50ms steps, click readout to reset)
+        let ad_hdr = gtk::Label::builder()
+            .label("AUDIO SYNC")
+            .xalign(0.0)
+            .css_classes(["popover-section-label"])
+            .build();
+        self.tracks_box.append(&ad_hdr);
+        self.tracks_box.append(&self.build_sync_row(true, 50_000));
+
         // Subtitle tracks
         let s_hdr = gtk::Label::builder()
             .label("SUBTITLES")
@@ -1279,7 +1293,7 @@ impl AppCtx {
         let this_off = self.clone();
         off_btn.connect_clicked(move |_| {
             this_off.engine.borrow().select_track(TrackKind::Subtitle, None);
-            this_off.tracks_btn.remove_css_class("osd-btn-active");
+            this_off.update_tracks_btn_highlight(false);
             this_off.show_hud("Subtitles: Off");
             this_off.tracks_popover.popdown();
         });
@@ -1294,84 +1308,25 @@ impl AppCtx {
                 this.engine
                     .borrow()
                     .select_track(TrackKind::Subtitle, Some(&tid));
-                this.tracks_btn.add_css_class("osd-btn-active");
+                this.update_tracks_btn_highlight(true);
                 this.show_hud(&format!("Subtitles: {label_text}"));
                 this.tracks_popover.popdown();
             });
             self.tracks_box.append(&b);
         }
 
-        // Subtitle sync delay controls
+        // Subtitle sync delay control (±100ms steps, click readout to reset)
         let d_hdr = gtk::Label::builder()
-            .label("SUBTITLE DELAY")
+            .label("SUBTITLE SYNC")
             .xalign(0.0)
             .css_classes(["popover-section-label"])
             .build();
         self.tracks_box.append(&d_hdr);
-
-        let delay_row = gtk::Box::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .spacing(4)
-            .halign(gtk::Align::Fill)
-            .build();
-        let delay_label = gtk::Label::builder()
-            .label(format!(
-                "{:+.1}s",
-                self.engine.borrow().subtitle_delay_us() as f64 / 1_000_000.0
-            ))
-            .hexpand(true)
-            .css_classes(["osd-time"])
-            .build();
-        let minus_btn = gtk::Button::builder()
-            .label("−0.5s")
-            .css_classes(["flat"])
-            .build();
-        let reset_btn = gtk::Button::builder()
-            .label("0.0s")
-            .css_classes(["flat"])
-            .build();
-        let plus_btn = gtk::Button::builder()
-            .label("+0.5s")
-            .css_classes(["flat"])
-            .build();
-        {
-            let this = self.clone();
-            let lbl = delay_label.clone();
-            minus_btn.connect_clicked(move |_| {
-                let d = this.engine.borrow().subtitle_delay_us() - 500_000;
-                this.engine.borrow().set_subtitle_delay_us(d);
-                lbl.set_label(&format!("{:+.1}s", d as f64 / 1_000_000.0));
-                this.show_hud(&format!("Subtitle delay: {:+.1}s", d as f64 / 1_000_000.0));
-            });
-        }
-        {
-            let this = self.clone();
-            let lbl = delay_label.clone();
-            reset_btn.connect_clicked(move |_| {
-                this.engine.borrow().set_subtitle_delay_us(0);
-                lbl.set_label("+0.0s");
-                this.show_hud("Subtitle delay: 0.0s");
-            });
-        }
-        {
-            let this = self.clone();
-            let lbl = delay_label.clone();
-            plus_btn.connect_clicked(move |_| {
-                let d = this.engine.borrow().subtitle_delay_us() + 500_000;
-                this.engine.borrow().set_subtitle_delay_us(d);
-                lbl.set_label(&format!("{:+.1}s", d as f64 / 1_000_000.0));
-                this.show_hud(&format!("Subtitle delay: {:+.1}s", d as f64 / 1_000_000.0));
-            });
-        }
-        delay_row.append(&minus_btn);
-        delay_row.append(&delay_label);
-        delay_row.append(&reset_btn);
-        delay_row.append(&plus_btn);
-        self.tracks_box.append(&delay_row);
+        self.tracks_box.append(&self.build_sync_row(false, 100_000));
 
         let load_sub = gtk::Button::builder()
             .label("Load Subtitle File…")
-            .css_classes(["flat"])
+            .css_classes(["flat", "vela-menu-item"])
             .margin_top(4)
             .build();
         let this_load = self.clone();
@@ -1569,16 +1524,24 @@ impl AppCtx {
                 self.engine.borrow().previous_frame();
                 glib::Propagation::Stop
             }
+            gdk::Key::g | gdk::Key::G => {
+                let d = self.engine.borrow().audio_delay_us() - 50_000;
+                self.apply_audio_delay(d);
+                glib::Propagation::Stop
+            }
+            gdk::Key::h | gdk::Key::H => {
+                let d = self.engine.borrow().audio_delay_us() + 50_000;
+                self.apply_audio_delay(d);
+                glib::Propagation::Stop
+            }
             gdk::Key::z | gdk::Key::Z => {
-                let d = self.engine.borrow().subtitle_delay_us() - 500_000;
-                self.engine.borrow().set_subtitle_delay_us(d);
-                self.show_hud(&format!("Subtitle delay: {:+.1}s", d as f64 / 1_000_000.0));
+                let d = self.engine.borrow().subtitle_delay_us() - 100_000;
+                self.apply_subtitle_delay(d);
                 glib::Propagation::Stop
             }
             gdk::Key::x | gdk::Key::X => {
-                let d = self.engine.borrow().subtitle_delay_us() + 500_000;
-                self.engine.borrow().set_subtitle_delay_us(d);
-                self.show_hud(&format!("Subtitle delay: {:+.1}s", d as f64 / 1_000_000.0));
+                let d = self.engine.borrow().subtitle_delay_us() + 100_000;
+                self.apply_subtitle_delay(d);
                 glib::Propagation::Stop
             }
             gdk::Key::S if shift => {
@@ -1599,6 +1562,145 @@ impl AppCtx {
             }
             _ => glib::Propagation::Proceed,
         }
+    }
+
+    fn apply_audio_delay(&self, delay_us: i64) {
+        self.engine.borrow().set_audio_delay_us(delay_us);
+        let has_sub = self
+            .engine
+            .borrow()
+            .tracks(TrackKind::Subtitle)
+            .iter()
+            .any(|t| t.selected);
+        self.update_tracks_btn_highlight(has_sub);
+        self.show_hud(&format!("Audio delay: {}", format_delay_us(delay_us)));
+    }
+
+    fn apply_subtitle_delay(&self, delay_us: i64) {
+        self.engine.borrow().set_subtitle_delay_us(delay_us);
+        let has_sub = self
+            .engine
+            .borrow()
+            .tracks(TrackKind::Subtitle)
+            .iter()
+            .any(|t| t.selected);
+        self.update_tracks_btn_highlight(has_sub);
+        self.show_hud(&format!("Subtitle delay: {}", format_delay_us(delay_us)));
+    }
+
+    fn update_tracks_btn_highlight(&self, sub_selected: bool) {
+        let non_zero_delay = self.engine.borrow().audio_delay_us() != 0
+            || self.engine.borrow().subtitle_delay_us() != 0;
+        if sub_selected || non_zero_delay {
+            self.tracks_btn.add_css_class("osd-btn-active");
+        } else {
+            self.tracks_btn.remove_css_class("osd-btn-active");
+        }
+    }
+
+    fn build_sync_row(self: &Rc<Self>, is_audio: bool, step_us: i64) -> gtk::Box {
+        let row = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(2)
+            .halign(gtk::Align::Fill)
+            .build();
+        row.add_css_class("sync-row");
+
+        let cur = if is_audio {
+            self.engine.borrow().audio_delay_us()
+        } else {
+            self.engine.borrow().subtitle_delay_us()
+        };
+
+        let step_ms = step_us / 1_000;
+        let minus_btn = gtk::Button::builder()
+            .label(&format!("−{step_ms}"))
+            .tooltip_text(if is_audio {
+                "Play audio earlier (G)"
+            } else {
+                "Show subtitles earlier (Z)"
+            })
+            .build();
+        minus_btn.add_css_class("sync-btn");
+
+        let readout_btn = gtk::Button::builder()
+            .label(&format_delay_us(cur))
+            .hexpand(true)
+            .tooltip_text("Click to reset to 0 ms")
+            .build();
+        readout_btn.add_css_class("sync-readout");
+        if cur != 0 {
+            readout_btn.add_css_class("sync-nonzero");
+        }
+
+        let plus_btn = gtk::Button::builder()
+            .label(&format!("+{step_ms}"))
+            .tooltip_text(if is_audio {
+                "Play audio later (H)"
+            } else {
+                "Show subtitles later (X)"
+            })
+            .build();
+        plus_btn.add_css_class("sync-btn");
+
+        let update_readout = |btn: &gtk::Button, val: i64| {
+            btn.set_label(&format_delay_us(val));
+            if val != 0 {
+                btn.add_css_class("sync-nonzero");
+            } else {
+                btn.remove_css_class("sync-nonzero");
+            }
+        };
+
+        {
+            let this = self.clone();
+            let ro = readout_btn.clone();
+            minus_btn.connect_clicked(move |_| {
+                let next = if is_audio {
+                    let v = this.engine.borrow().audio_delay_us() - step_us;
+                    this.apply_audio_delay(v);
+                    v
+                } else {
+                    let v = this.engine.borrow().subtitle_delay_us() - step_us;
+                    this.apply_subtitle_delay(v);
+                    v
+                };
+                update_readout(&ro, next);
+            });
+        }
+        {
+            let this = self.clone();
+            let ro = readout_btn.clone();
+            readout_btn.connect_clicked(move |_| {
+                if is_audio {
+                    this.apply_audio_delay(0);
+                } else {
+                    this.apply_subtitle_delay(0);
+                }
+                update_readout(&ro, 0);
+            });
+        }
+        {
+            let this = self.clone();
+            let ro = readout_btn.clone();
+            plus_btn.connect_clicked(move |_| {
+                let next = if is_audio {
+                    let v = this.engine.borrow().audio_delay_us() + step_us;
+                    this.apply_audio_delay(v);
+                    v
+                } else {
+                    let v = this.engine.borrow().subtitle_delay_us() + step_us;
+                    this.apply_subtitle_delay(v);
+                    v
+                };
+                update_readout(&ro, next);
+            });
+        }
+
+        row.append(&minus_btn);
+        row.append(&readout_btn);
+        row.append(&plus_btn);
+        row
     }
 
     fn cycle_track(&self, kind: TrackKind) {
@@ -1903,6 +2005,24 @@ fn menu_item_btn(label: &str, selected: bool) -> gtk::Button {
 fn set_revealed_if_changed(rev: &gtk::Revealer, want: bool) {
     if rev.reveals_child() != want {
         rev.set_reveal_child(want);
+    }
+}
+
+fn format_delay_us(us: i64) -> String {
+    let ms = us / 1_000;
+    if ms == 0 {
+        "0 ms".to_string()
+    } else if ms.abs() >= 1_000 {
+        let secs = ms as f64 / 1_000.0;
+        if secs >= 0.0 {
+            format!("+{secs:.2} s")
+        } else {
+            format!("−{:.2} s", secs.abs())
+        }
+    } else if ms > 0 {
+        format!("+{ms} ms")
+    } else {
+        format!("−{} ms", ms.abs())
     }
 }
 

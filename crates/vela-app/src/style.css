@@ -294,6 +294,58 @@ button.vela-menu-item.selected {
   font-weight: 600;
 }
 
+.sync-row {
+  background-color: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 10px;
+  padding: 2px 4px;
+  margin: 2px 4px 4px 4px;
+}
+
+button.sync-btn {
+  background-image: none;
+  background-color: transparent;
+  color: rgba(255, 255, 255, 0.88);
+  border: none;
+  box-shadow: none;
+  border-radius: 7px;
+  min-width: 34px;
+  min-height: 26px;
+  padding: 0 6px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  transition: background-color 110ms ease, color 110ms ease;
+}
+
+button.sync-btn:hover {
+  background-color: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+}
+
+button.sync-readout {
+  background-image: none;
+  background-color: transparent;
+  color: rgba(255, 255, 255, 0.82);
+  border: none;
+  box-shadow: none;
+  border-radius: 7px;
+  min-height: 26px;
+  padding: 0 8px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  transition: background-color 110ms ease, color 110ms ease;
+}
+
+button.sync-readout:hover {
+  background-color: rgba(255, 255, 255, 0.1);
+  color: #ffffff;
+}
+
+button.sync-readout.sync-nonzero {
+  color: #b7c2ff;
+}
+
 .home-stage {
   background: radial-gradient(
     ellipse at 50% 25%,
