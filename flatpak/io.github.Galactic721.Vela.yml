@@ -43,6 +43,36 @@ modules:
       - /lib/pkgconfig
       - /lib/*.la
 
+  # 0a. libebml + libmatroska so VLC builds its native mkv demuxer (fixes MKV
+  # embedded SRT/ASS/SSA/PGS subtitles and 10-bit HEVC seeking).
+  - name: libebml
+    buildsystem: cmake-ninja
+    config-opts:
+      - -DBUILD_SHARED_LIBS=ON
+      - -DCMAKE_INSTALL_LIBDIR=lib
+    sources:
+      - type: git
+        url: https://github.com/Matroska-Org/libebml.git
+        tag: release-1.4.7
+    cleanup:
+      - /include
+      - /lib/pkgconfig
+      - /lib/cmake
+
+  - name: libmatroska
+    buildsystem: cmake-ninja
+    config-opts:
+      - -DBUILD_SHARED_LIBS=ON
+      - -DCMAKE_INSTALL_LIBDIR=lib
+    sources:
+      - type: git
+        url: https://github.com/Matroska-Org/libmatroska.git
+        tag: release-1.7.2
+    cleanup:
+      - /include
+      - /lib/pkgconfig
+      - /lib/cmake
+
   # 1. Stripped libvlc 4.0 built from your forked videolan/vlc repo
   - name: libvlc-minimal
     buildsystem: meson

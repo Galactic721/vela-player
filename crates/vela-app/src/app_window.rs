@@ -1817,7 +1817,7 @@ fn register_actions(window: &adw::ApplicationWindow, ctx: Rc<AppCtx>) {
             .developer_name("Vela Contributors")
             .version(env!("CARGO_PKG_VERSION"))
             .comments(format!(
-                "Minimal, modern media player built in Rust & GTK4.\nEngine: libvlc {}",
+                "Minimal, modern media player built in Rust &amp; GTK4.\nEngine: libvlc {}",
                 PlayerEngine::version()
             ))
             .license_type(gtk::License::Gpl30)
