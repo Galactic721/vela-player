@@ -52,6 +52,7 @@ impl GlFns {
                 if p.is_null() {
                     return None;
                 }
+                #[allow(clippy::missing_transmute_annotations)]
                 std::mem::transmute(p)
             }};
         }
