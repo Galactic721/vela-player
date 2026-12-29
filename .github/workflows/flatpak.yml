@@ -25,13 +25,13 @@ jobs:
           curl -sSL -o flatpak-cargo-generator.py \
             https://raw.githubusercontent.com/flatpak/flatpak-builder-tools/master/cargo/flatpak-cargo-generator.py
           python3 flatpak-cargo-generator.py Cargo.lock -o flatpak/cargo-sources.json
-          sed -i 's|# - cargo-sources.json|- cargo-sources.json|' flatpak/io.github.OWNER.Vela.yml
+          sed -i 's|# - cargo-sources.json|- cargo-sources.json|' flatpak/io.github.Galactic721.Vela.yml
 
       - name: Build Flatpak repo & bundle
         uses: flatpak/flatpak-github-actions/flatpak-builder@v6
         with:
           bundle: vela-x86_64.flatpak
-          manifest-path: flatpak/io.github.OWNER.Vela.yml
+          manifest-path: flatpak/io.github.Galactic721.Vela.yml
           cache-key: flatpak-builder-${{ github.sha }}
 
       - name: Create .flatpakref for one-click install
@@ -41,7 +41,7 @@ jobs:
           cat > gh-pages/vela.flatpakref <<EOF
           [Flatpak Ref]
           Title=Vela Media Player
-          Name=io.github.OWNER.Vela
+          Name=io.github.Galactic721.Vela
           Branch=master
           Url=https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/
           IsRuntime=false

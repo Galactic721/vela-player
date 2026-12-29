@@ -7,7 +7,7 @@ use adw::prelude::*;
 use app_window::VelaWindow;
 use gtk::{gdk, gio};
 
-const APP_ID: &str = "io.github.OWNER.Vela";
+const APP_ID: &str = "io.github.Galactic721.Vela";
 
 fn main() -> glib::ExitCode {
     tracing_subscriber::fmt()

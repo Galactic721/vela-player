@@ -12,11 +12,11 @@ A minimal, modern media player written in **Rust** with **GTK4 + Libadwaita**, p
 
 ## Installing via Flatpak
 
-Once GitHub Actions publishes the repo & release (replace `OWNER` with your GitHub username):
+Once GitHub Actions publishes the repo & release (replace `Galactic721` with your GitHub username):
 
 ```bash
 # Auto-updating GitHub Pages Flatpak repo
-flatpak install --user https://OWNER.github.io/vela-player/vela.flatpakref
+flatpak install --user https://Galactic721.github.io/vela-player/vela.flatpakref
 
 # Or single-file bundle from GitHub Releases
 flatpak install --user ./vela-x86_64.flatpak
@@ -47,4 +47,4 @@ cargo run --no-default-features -p vela-app --features vela-app/mock
 ## Note on Naming & License
 
 - **License:** GPL-3.0-or-later (compatible with VLC / `libvlc` GPLv2+).
-- **Branding:** Replace `OWNER` in `flatpak/`, `data/`, and `Cargo.toml` with your GitHub username before publishing. Vela uses original branding and icon to respect VideoLAN's VLC trademark.
+- **Branding:** Replace `Galactic721` in `flatpak/`, `data/`, and `Cargo.toml` with your GitHub username before publishing. Vela uses original branding and icon to respect VideoLAN's VLC trademark.

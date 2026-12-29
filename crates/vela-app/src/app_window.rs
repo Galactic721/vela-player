@@ -1279,7 +1279,7 @@ fn register_actions(window: &adw::ApplicationWindow, ctx: Rc<AppCtx>) {
     about.connect_activate(clone!(#[strong] ctx, move |_, _| {
         let dlg = adw::AboutDialog::builder()
             .application_name("Vela")
-            .application_icon("io.github.OWNER.Vela")
+            .application_icon("io.github.Galactic721.Vela")
             .developer_name("Vela Contributors")
             .version(env!("CARGO_PKG_VERSION"))
             .comments(format!(

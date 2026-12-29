@@ -1,4 +1,4 @@
-id: io.github.OWNER.Vela
+id: io.github.Galactic721.Vela
 runtime: org.gnome.Platform
 runtime-version: '49'
 sdk: org.gnome.Sdk
@@ -36,7 +36,7 @@ modules:
       - --libdir=lib
     sources:
       - type: git
-        url: https://github.com/OWNER/vlc.git
+        url: https://github.com/Galactic721/vlc.git
         branch: vela-minimal
     cleanup:
       - /share/doc
@@ -51,9 +51,9 @@ modules:
       - cargo --offline fetch --manifest-path Cargo.toml --verbose || true
       - cargo build --release --frozen -p vela-app --features libvlc
       - install -Dm755 target/release/vela /app/bin/vela
-      - install -Dm644 data/io.github.OWNER.Vela.desktop /app/share/applications/io.github.OWNER.Vela.desktop
-      - install -Dm644 data/io.github.OWNER.Vela.metainfo.xml /app/share/metainfo/io.github.OWNER.Vela.metainfo.xml
-      - install -Dm644 data/icons/hicolor/scalable/apps/io.github.OWNER.Vela.svg /app/share/icons/hicolor/scalable/apps/io.github.OWNER.Vela.svg
+      - install -Dm644 data/io.github.Galactic721.Vela.desktop /app/share/applications/io.github.Galactic721.Vela.desktop
+      - install -Dm644 data/io.github.Galactic721.Vela.metainfo.xml /app/share/metainfo/io.github.Galactic721.Vela.metainfo.xml
+      - install -Dm644 data/icons/hicolor/scalable/apps/io.github.Galactic721.Vela.svg /app/share/icons/hicolor/scalable/apps/io.github.Galactic721.Vela.svg
     sources:
       - type: dir
         path: ..

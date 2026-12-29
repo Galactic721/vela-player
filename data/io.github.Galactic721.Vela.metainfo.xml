@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
-  <id>io.github.OWNER.Vela</id>
+  <id>io.github.Galactic721.Vela</id>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>GPL-3.0-or-later</project_license>
   <name>Vela</name>
@@ -18,9 +18,9 @@
       <li>Zero bloat: no legacy skins, Lua servers, TV tuners, disc menus, equalizer, or Chromecast</li>
     </ul>
   </description>
-  <launchable type="desktop-id">io.github.OWNER.Vela.desktop</launchable>
-  <url type="homepage">https://github.com/OWNER/vela-player</url>
-  <url type="bugtracker">https://github.com/OWNER/vela-player/issues</url>
+  <launchable type="desktop-id">io.github.Galactic721.Vela.desktop</launchable>
+  <url type="homepage">https://github.com/Galactic721/vela-player</url>
+  <url type="bugtracker">https://github.com/Galactic721/vela-player/issues</url>
   <content_rating type="oars-1.1" />
   <releases>
     <release version="0.1.0" date="2026-12-29">
