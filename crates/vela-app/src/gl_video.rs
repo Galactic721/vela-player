@@ -8,9 +8,10 @@
 
 use glib::prelude::*;
 use gtk::prelude::*;
-use player_core::TripleBufferState;
+use player_core::{AspectRatio, TripleBufferState};
 use std::cell::{Cell, RefCell};
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
+use std::path::PathBuf;
 use std::ptr;
 use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex};
@@ -497,6 +498,13 @@ struct GlFns {
     glDrawArrays: unsafe extern "C" fn(u32, i32, i32),
     glDeleteProgram: unsafe extern "C" fn(u32),
     glDeleteVertexArrays: unsafe extern "C" fn(i32, *const u32),
+    glGetIntegerv: unsafe extern "C" fn(u32, *mut i32),
+    glGenFramebuffers: unsafe extern "C" fn(i32, *mut u32),
+    glDeleteFramebuffers: unsafe extern "C" fn(i32, *const u32),
+    glBindFramebuffer: unsafe extern "C" fn(u32, u32),
+    glFramebufferTexture2D: unsafe extern "C" fn(u32, u32, u32, u32, i32),
+    glPixelStorei: unsafe extern "C" fn(u32, i32),
+    glReadPixels: unsafe extern "C" fn(i32, i32, i32, i32, u32, u32, *mut c_void),
 }
 
 unsafe fn load_gl_symbol(name: &str) -> *mut c_void {
@@ -547,6 +555,13 @@ impl GlFns {
             glDrawArrays: sym!(glDrawArrays),
             glDeleteProgram: sym!(glDeleteProgram),
             glDeleteVertexArrays: sym!(glDeleteVertexArrays),
+            glGetIntegerv: sym!(glGetIntegerv),
+            glGenFramebuffers: sym!(glGenFramebuffers),
+            glDeleteFramebuffers: sym!(glDeleteFramebuffers),
+            glBindFramebuffer: sym!(glBindFramebuffer),
+            glFramebufferTexture2D: sym!(glFramebufferTexture2D),
+            glPixelStorei: sym!(glPixelStorei),
+            glReadPixels: sym!(glReadPixels),
         })
     }
 }
@@ -615,6 +630,13 @@ impl Default for RendererState {
     }
 }
 
+type ScreenshotDoneCb = Box<dyn Fn(Result<PathBuf, String>)>;
+
+struct PendingScreenshot {
+    path: PathBuf,
+    on_done: ScreenshotDoneCb,
+}
+
 #[derive(Clone)]
 pub struct VideoSurface {
     area: gtk::GLArea,
@@ -625,6 +647,8 @@ pub struct VideoSurface {
     #[allow(dead_code)]
     is_gles: Rc<Cell<bool>>,
     realized: Rc<Cell<bool>>,
+    aspect_ratio: Rc<Cell<AspectRatio>>,
+    pending_screenshot: Rc<RefCell<Option<PendingScreenshot>>>,
 }
 
 impl VideoSurface {
@@ -643,6 +667,8 @@ impl VideoSurface {
         let shared_egl = Arc::new(SharedEglSlot::new());
         let is_gles = Rc::new(Cell::new(false));
         let realized = Rc::new(Cell::new(false));
+        let aspect_ratio = Rc::new(Cell::new(AspectRatio::Default));
+        let pending_screenshot: Rc<RefCell<Option<PendingScreenshot>>> = Rc::new(RefCell::new(None));
         let renderer = Rc::new(RefCell::new(RendererState::default()));
 
         {
@@ -771,6 +797,8 @@ impl VideoSurface {
         {
             let buffer = buffer.clone();
             let renderer = renderer.clone();
+            let aspect_ratio = aspect_ratio.clone();
+            let pending_screenshot = pending_screenshot.clone();
             area.connect_render(move |area, _ctx| {
                 let scale = area.scale_factor().max(1);
                 let w = (area.width() * scale).max(1);
@@ -778,6 +806,9 @@ impl VideoSurface {
 
                 let st = renderer.borrow();
                 let Some(fns) = &st.fns else {
+                    if let Some(req) = pending_screenshot.borrow_mut().take() {
+                        (req.on_done)(Err("Video renderer is not ready yet".into()));
+                    }
                     return glib::Propagation::Stop;
                 };
 
@@ -786,7 +817,14 @@ impl VideoSurface {
                     (fns.glClear)(GL_COLOR_BUFFER_BIT);
 
                     if let Some((tex, vw, vh)) = buffer.display_texture() {
-                        let (vx, vy, draw_w, draw_h) = fit_rect(w, h, vw as i32, vh as i32);
+                        // Crash-proof GPU screenshot readback directly from the displayed texture.
+                        if let Some(req) = pending_screenshot.borrow_mut().take() {
+                            let result = readback_texture_to_png(fns, tex, vw as i32, vh as i32, &req.path);
+                            (req.on_done)(result);
+                        }
+
+                        let (vx, vy, draw_w, draw_h) =
+                            fit_rect_with_aspect(w, h, vw as i32, vh as i32, aspect_ratio.get());
                         (fns.glViewport)(vx, vy, draw_w, draw_h);
                         (fns.glUseProgram)(st.program);
                         (fns.glActiveTexture)(GL_TEXTURE0);
@@ -797,6 +835,8 @@ impl VideoSurface {
                         (fns.glBindVertexArray)(0);
                         (fns.glBindTexture)(GL_TEXTURE_2D, 0);
                         (fns.glUseProgram)(0);
+                    } else if let Some(req) = pending_screenshot.borrow_mut().take() {
+                        (req.on_done)(Err("No video frame is currently displayed".into()));
                     }
                 }
 
@@ -810,7 +850,25 @@ impl VideoSurface {
             shared_egl,
             is_gles,
             realized,
+            aspect_ratio,
+            pending_screenshot,
         }
+    }
+
+    pub fn set_aspect_ratio(&self, ratio: AspectRatio) {
+        self.aspect_ratio.set(ratio);
+        self.area.queue_render();
+    }
+
+    pub fn request_screenshot<F>(&self, path: PathBuf, on_done: F)
+    where
+        F: Fn(Result<PathBuf, String>) + 'static,
+    {
+        *self.pending_screenshot.borrow_mut() = Some(PendingScreenshot {
+            path,
+            on_done: Box::new(on_done),
+        });
+        self.area.queue_render();
     }
 
     pub fn widget(&self) -> &gtk::GLArea {
@@ -1046,14 +1104,108 @@ unsafe fn compile_shader(fns: &GlFns, kind: u32, src: &str) -> u32 {
     shader
 }
 
-/// Computes `(x, y, width, height)` fitting `(vw, vh)` inside `(cw, ch)` with letterboxing.
-pub fn fit_rect(cw: i32, ch: i32, vw: i32, vh: i32) -> (i32, i32, i32, i32) {
+/// Reads a GL RGBA texture into a top-down PNG file without touching libvlc's snapshot code.
+unsafe fn readback_texture_to_png(
+    fns: &GlFns,
+    tex: u32,
+    vw: i32,
+    vh: i32,
+    path: &std::path::Path,
+) -> Result<PathBuf, String> {
+    const GL_FRAMEBUFFER_BINDING: u32 = 0x8CA6;
+    const GL_FRAMEBUFFER: u32 = 0x8D40;
+    const GL_COLOR_ATTACHMENT0: u32 = 0x8CE0;
+    const GL_PACK_ALIGNMENT: u32 = 0x0D05;
+    const GL_RGBA: u32 = 0x1908;
+    const GL_UNSIGNED_BYTE: u32 = 0x1401;
+
+    if vw <= 0 || vh <= 0 {
+        return Err("Invalid video frame dimensions".into());
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+
+    let mut prev_fbo: i32 = 0;
+    let mut prev_align: i32 = 4;
+    (fns.glGetIntegerv)(GL_FRAMEBUFFER_BINDING, &mut prev_fbo);
+    (fns.glGetIntegerv)(GL_PACK_ALIGNMENT, &mut prev_align);
+
+    let mut tmp_fbo: u32 = 0;
+    (fns.glGenFramebuffers)(1, &mut tmp_fbo);
+    (fns.glBindFramebuffer)(GL_FRAMEBUFFER, tmp_fbo);
+    (fns.glFramebufferTexture2D)(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+
+    let row_bytes = (vw as usize) * 4;
+    let total = row_bytes * (vh as usize);
+    let mut raw = vec![0u8; total];
+    (fns.glPixelStorei)(GL_PACK_ALIGNMENT, 1);
+    (fns.glReadPixels)(
+        0,
+        0,
+        vw,
+        vh,
+        GL_RGBA,
+        GL_UNSIGNED_BYTE,
+        raw.as_mut_ptr() as *mut c_void,
+    );
+
+    (fns.glPixelStorei)(GL_PACK_ALIGNMENT, prev_align);
+    (fns.glBindFramebuffer)(GL_FRAMEBUFFER, prev_fbo as u32);
+    (fns.glDeleteFramebuffers)(1, &tmp_fbo);
+
+    // GL textures have origin at bottom-left; PNG expects top-left.
+    let mut flipped = vec![0u8; total];
+    for y in 0..(vh as usize) {
+        let src_start = ((vh as usize) - 1 - y) * row_bytes;
+        let dst_start = y * row_bytes;
+        flipped[dst_start..dst_start + row_bytes]
+            .copy_from_slice(&raw[src_start..src_start + row_bytes]);
+    }
+
+    let bytes = glib::Bytes::from_owned(flipped);
+    let texture = gtk::gdk::MemoryTexture::new(
+        vw,
+        vh,
+        gtk::gdk::MemoryFormat::R8g8b8a8,
+        &bytes,
+        row_bytes,
+    );
+    texture
+        .save_to_png(path)
+        .map_err(|e| format!("Failed to save PNG: {e}"))?;
+    Ok(path.to_path_buf())
+}
+
+/// Computes `(x, y, width, height)` fitting or filling `(vw, vh)` inside `(cw, ch)`
+/// according to the selected `AspectRatio` mode.
+pub fn fit_rect_with_aspect(
+    cw: i32,
+    ch: i32,
+    vw: i32,
+    vh: i32,
+    mode: AspectRatio,
+) -> (i32, i32, i32, i32) {
     if cw <= 0 || ch <= 0 || vw <= 0 || vh <= 0 {
         return (0, 0, cw.max(0), ch.max(0));
     }
     let container_ar = cw as f64 / ch as f64;
-    let video_ar = vw as f64 / vh as f64;
-    if video_ar > container_ar {
+    let video_ar = mode.target_ratio().unwrap_or(vw as f64 / vh as f64);
+
+    if mode.is_fill() {
+        // Cover the entire container symmetrically (cropping edges cleanly).
+        if video_ar > container_ar {
+            let draw_h = ch;
+            let draw_w = ((ch as f64) * video_ar).round() as i32;
+            let x = (cw - draw_w) / 2;
+            (x, 0, draw_w, draw_h)
+        } else {
+            let draw_w = cw;
+            let draw_h = ((cw as f64) / video_ar).round() as i32;
+            let y = (ch - draw_h) / 2;
+            (0, y, draw_w, draw_h)
+        }
+    } else if video_ar > container_ar {
         let draw_w = cw;
         let draw_h = ((cw as f64) / video_ar).round() as i32;
         let y = (ch - draw_h) / 2;

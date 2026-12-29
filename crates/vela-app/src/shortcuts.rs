@@ -18,9 +18,12 @@ pub fn show_shortcuts_window(parent: &impl IsA<gtk::Window>) {
     let av = gtk::ShortcutsGroup::builder()
         .title("Audio, Subtitles & View")
         .build();
-    add(&av, "Up Down", "Volume up / down");
+    add(&av, "Up Down", "Volume up / down (or scroll wheel)");
     add(&av, "m", "Mute / unmute");
-    add(&av, "f", "Toggle fullscreen");
+    add(&av, "f", "Toggle fullscreen (double-click center)");
+    add(&av, "c", "Cycle aspect ratio / fill crop");
+    add(&av, "r", "Toggle total / remaining time");
+    add(&av, "<Shift>l", "Cycle loop mode (Off / One / Queue)");
     add(&av, "s", "Cycle subtitle track");
     add(&av, "a", "Cycle audio track");
     add(&av, "z x", "Subtitle delay −0.5s / +0.5s");

@@ -74,35 +74,55 @@ impl TrackInfo {
     }
 }
 
-/// Supported aspect ratio overrides for quick toggle.
+/// Supported aspect ratio and fill/crop modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AspectRatio {
     #[default]
     Default,
     Ratio16x9,
+    Ratio16x10,
     Ratio4x3,
     Ratio21x9,
     Ratio1x1,
+    Fill,
 }
 
 impl AspectRatio {
     pub fn as_libvlc_str(self) -> Option<&'static str> {
         match self {
-            Self::Default => None,
+            Self::Default | Self::Fill => None,
             Self::Ratio16x9 => Some("16:9"),
+            Self::Ratio16x10 => Some("16:10"),
             Self::Ratio4x3 => Some("4:3"),
             Self::Ratio21x9 => Some("21:9"),
             Self::Ratio1x1 => Some("1:1"),
         }
     }
 
+    pub fn target_ratio(self) -> Option<f64> {
+        match self {
+            Self::Default | Self::Fill => None,
+            Self::Ratio16x9 => Some(16.0 / 9.0),
+            Self::Ratio16x10 => Some(16.0 / 10.0),
+            Self::Ratio4x3 => Some(4.0 / 3.0),
+            Self::Ratio21x9 => Some(21.0 / 9.0),
+            Self::Ratio1x1 => Some(1.0),
+        }
+    }
+
+    pub fn is_fill(self) -> bool {
+        matches!(self, Self::Fill)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
-            Self::Default => "Default",
+            Self::Default => "Auto",
             Self::Ratio16x9 => "16:9",
+            Self::Ratio16x10 => "16:10",
             Self::Ratio4x3 => "4:3",
             Self::Ratio21x9 => "21:9",
             Self::Ratio1x1 => "1:1",
+            Self::Fill => "Fill",
         }
     }
 
@@ -110,10 +130,18 @@ impl AspectRatio {
         &[
             Self::Default,
             Self::Ratio16x9,
+            Self::Ratio16x10,
             Self::Ratio4x3,
             Self::Ratio21x9,
             Self::Ratio1x1,
+            Self::Fill,
         ]
+    }
+
+    pub fn next(self) -> Self {
+        let all = Self::all();
+        let idx = all.iter().position(|&r| r == self).unwrap_or(0);
+        all[(idx + 1) % all.len()]
     }
 }
 

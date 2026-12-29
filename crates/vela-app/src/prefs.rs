@@ -147,7 +147,7 @@ pub fn show_preferences_dialog(
 
     // Languages
     let langs = adw::PreferencesGroup::builder()
-        .title("Tracks & Subtitles")
+        .title("Tracks &amp; Subtitles")
         .description("Optional ISO-639 codes such as eng, jpn, hin, spa")
         .build();
 

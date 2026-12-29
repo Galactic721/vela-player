@@ -205,6 +205,10 @@ mod imp {
                 CString::new("--no-video-title-show").unwrap(),
                 CString::new("--no-stats").unwrap(),
                 CString::new("--no-osd").unwrap(),
+                // Prefer PulseAudio (works seamlessly on PipeWire-Pulse in Flatpak with
+                // ~120ms latency for instant volume/speed response), falling back to ALSA.
+                CString::new("--aout=pulse,alsa").unwrap(),
+                CString::new("--file-caching=300").unwrap(),
             ];
             if !hardware_decoding {
                 args.push(CString::new("--avcodec-hw=none").unwrap());
@@ -457,13 +461,35 @@ mod imp {
             match track_id {
                 None => unsafe { libvlc_media_player_unselect_track_type(self.player, vlc_type) },
                 Some(id) => {
-                    if let Ok(c_id) = CString::new(id) {
-                        unsafe {
-                            libvlc_media_player_select_tracks_by_ids(
-                                self.player,
-                                vlc_type,
-                                c_id.as_ptr(),
-                            );
+                    let list =
+                        unsafe { libvlc_media_player_get_tracklist(self.player, vlc_type, false) };
+                    let mut matched = false;
+                    if !list.is_null() {
+                        let count = unsafe { libvlc_media_tracklist_count(list) };
+                        for i in 0..count {
+                            let t = unsafe { libvlc_media_tracklist_at(list, i) };
+                            if t.is_null() {
+                                continue;
+                            }
+                            let tr = unsafe { &*t };
+                            let tid = c_str_opt(tr.psz_id).unwrap_or_else(|| tr.i_id.to_string());
+                            if tid == id || tr.i_id.to_string() == id {
+                                unsafe { libvlc_media_player_select_track(self.player, t) };
+                                matched = true;
+                                break;
+                            }
+                        }
+                        unsafe { libvlc_media_tracklist_delete(list) };
+                    }
+                    if !matched {
+                        if let Ok(c_id) = CString::new(id) {
+                            unsafe {
+                                libvlc_media_player_select_tracks_by_ids(
+                                    self.player,
+                                    vlc_type,
+                                    c_id.as_ptr(),
+                                );
+                            }
                         }
                     }
                 }
