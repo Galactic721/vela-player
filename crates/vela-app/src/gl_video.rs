@@ -564,7 +564,7 @@ const VERT_SRC_GL33: &str = r#"#version 330 core
 out vec2 v_uv;
 void main() {
     vec2 pos = vec2(float(gl_VertexID & 1) * 2.0 - 1.0, float(gl_VertexID >> 1) * 2.0 - 1.0);
-    v_uv = vec2((pos.x + 1.0) * 0.5, 1.0 - (pos.y + 1.0) * 0.5);
+    v_uv = (pos + 1.0) * 0.5;
     gl_Position = vec4(pos, 0.0, 1.0);
 }
 "#;
@@ -582,7 +582,7 @@ const VERT_SRC_GLES3: &str = r#"#version 300 es
 out vec2 v_uv;
 void main() {
     vec2 pos = vec2(float(gl_VertexID & 1) * 2.0 - 1.0, float(gl_VertexID >> 1) * 2.0 - 1.0);
-    v_uv = vec2((pos.x + 1.0) * 0.5, 1.0 - (pos.y + 1.0) * 0.5);
+    v_uv = (pos + 1.0) * 0.5;
     gl_Position = vec4(pos, 0.0, 1.0);
 }
 "#;
